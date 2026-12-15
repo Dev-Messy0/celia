@@ -14,10 +14,10 @@
 </head>
 <body>
   <main class="wrap">
-    <header class="top"><div class="brand"><span class="mark">C</span><span>Célia <span style="color:#888d9b;font-weight:500">/ Admin</span></span></div><span class="secure">Connexion chiffrée par jeton</span></header>
+    <header class="top"><div class="brand"><span class="mark">C</span><span>Célia <span style="color:#888d9b;font-weight:500">/ Admin</span></span></div><span class="secure">Accès administrateur</span></header>
     <section class="hero"><div class="eyebrow">WhatsApp · Connexion de session</div><h1>Connecter Célia</h1><p>Associe le compte WhatsApp de Célia avec un code de liaison ou en scannant un QR code.</p></section>
     <section class="card">
-      <div class="auth"><div class="field"><label for="token">Jeton administrateur</label><input class="input" id="token" type="password" autocomplete="current-password" placeholder="Colle le jeton affiché par le serveur"></div><button class="btn ghost" id="authBtn">Déverrouiller</button></div><div id="authStatus" class="auth-feedback">Le jeton apparaît une fois dans les logs au premier démarrage du serveur.</div>
+      <div class="auth"><div class="field"><label for="token">Mot de passe administrateur</label><input class="input" id="token" type="password" autocomplete="current-password" placeholder="Saisis le mot de passe administrateur"></div><button class="btn ghost" id="authBtn">Déverrouiller</button></div><div id="authStatus" class="auth-feedback">Saisis le mot de passe administrateur pour gérer la connexion WhatsApp.</div>
       <div id="connectUi" class="hide">
         <div class="field" style="padding:20px 24px 0"><label for="number">Numéro WhatsApp international</label><input class="input" id="number" type="tel" inputmode="numeric" placeholder="Ex. 241XXXXXXXX" autocomplete="tel"></div>
         <div class="modes"><button class="tab active" data-mode="pair">Code de liaison</button><button class="tab" data-mode="qr">QR code</button></div>
@@ -28,7 +28,7 @@
         </div>
       </div>
     </section>
-    <div class="foot">Le jeton administrateur est enregistré uniquement dans cet onglet. Garde-le privé.</div>
+    <div class="foot">Le mot de passe est conservé uniquement dans cet onglet.</div>
   </main>
 <script>
 (() => {

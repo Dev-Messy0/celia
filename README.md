@@ -4,7 +4,7 @@ Bot WhatsApp autonome basé sur Baileys, destiné à la gestion des groupes. Les
 
 ## Socle inclus
 
-- Connexion WhatsApp depuis la page d’administration à `/` avec code de liaison ou QR code. Au premier démarrage, le jeton admin est créé dans `data/admin-token.txt` et affiché une seule fois dans les logs du serveur.
+- Connexion WhatsApp depuis la page d’administration à `/` avec code de liaison ou QR code. L’accès admin utilise le mot de passe configuré via `ADMIN_PASSWORD_SHA256` dans `config.js`. Si aucun mot de passe ni jeton n’est configuré, le serveur crée un jeton local dans `data/admin-token.txt` et l’affiche une seule fois dans ses logs.
 - Gestion des groupes dans `system/group-handler.js` : accueil aléatoire, acceptation automatique des demandes d'adhésion, anti-spam et suppression des liens envoyés par les membres (admins exemptés; désactivation possible par groupe avec `antilink: false` dans `data/groupSetting.json`).
 - Le handler de groupe est dans `handler.js`. Célia comprend les images et transcrit les audios ordinaires, répond lorsqu'on l'appelle et peut intervenir rarement dans une discussion ou relancer le groupe après une période calme.
 - Les commandes de promotion, retrait des droits admin, exclusion et partage du lien du groupe ne sont exécutées qu'après vérification que l'auteur est administrateur.

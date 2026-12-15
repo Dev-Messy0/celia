@@ -5,6 +5,7 @@ const config = {
   WA_CHANELL: "",
   HOST: "127.0.0.1",
   PORT: 3777,
+  ADMIN_PASSWORD_SHA256: "673047c52addd64a8c68182504c348c552571c1ce9f552e82ab6ec32f40cf424",
   GEMINI_API_KEY: "AIzaSyCUT_16OIwK7_i1HB1qm9pyZfgqKg5QXhU",
   GEMINI_MODEL: "gemini-2.5-flash",
   GEMINI_TRANSCRIBE_MODEL: "gemini-3.8-flash",

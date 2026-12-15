@@ -42,7 +42,8 @@ if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
 if (!fs.existsSync(adminDir)) fs.mkdirSync(adminDir, { recursive: true });
 
 let adminToken = String(config.ADMIN_TOKEN || '').trim();
-if (!adminToken) {
+const adminPasswordHash = String(config.ADMIN_PASSWORD_SHA256 || '').trim().toLowerCase();
+if (!adminToken && !adminPasswordHash) {
     if (fs.existsSync(adminTokenPath)) {
         adminToken = fs.readFileSync(adminTokenPath, 'utf8').trim();
     } else {
@@ -56,11 +57,18 @@ app.use(express.static(adminDir, { index: 'index.html' }));
 
 function requireAdmin(req, res, next) {
     const supplied = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '');
-    const expectedBuffer = Buffer.from(adminToken);
-    const suppliedBuffer = Buffer.from(supplied);
-    const authorized = suppliedBuffer.length === expectedBuffer.length
-        && crypto.timingSafeEqual(suppliedBuffer, expectedBuffer);
-    if (!authorized) return res.status(401).json({ success: false, error: 'Jeton administrateur invalide.' });
+    let authorized = false;
+    if (adminPasswordHash && /^[a-f0-9]{64}$/.test(adminPasswordHash)) {
+        const expectedBuffer = Buffer.from(adminPasswordHash, 'hex');
+        const suppliedBuffer = crypto.createHash('sha256').update(supplied).digest();
+        authorized = crypto.timingSafeEqual(suppliedBuffer, expectedBuffer);
+    } else {
+        const expectedBuffer = Buffer.from(adminToken);
+        const suppliedBuffer = Buffer.from(supplied);
+        authorized = suppliedBuffer.length === expectedBuffer.length
+            && crypto.timingSafeEqual(suppliedBuffer, expectedBuffer);
+    }
+    if (!authorized) return res.status(401).json({ success: false, error: 'Mot de passe administrateur invalide.' });
     next();
 }
 
