@@ -1,0 +1,8 @@
+node_modules/
+accounts/
+data/*.json
+data/*.tmp
+*.log
+.env
+.env.*
+!.env.example
