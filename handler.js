@@ -15,6 +15,8 @@ const recentGroupMessages = new Map();
 const seenMessages = new Set();
 const replyQueues = new Map();
 const lastGroupReactions = new Map();
+const pendingDmFollowups = new Map();
+const dmFollowupTimers = new Map();
 const MAX_HISTORY = 8;
 let stickerCache;
 let geminiKeyCursor = 0;
@@ -329,6 +331,20 @@ function isUnregistrationMessage(text) {
     return /^(?:se d[eé]sinscrire|d[eé]sinscrire|stop)$/i.test(text.trim());
 }
 
+function hasBusyCommitment(text) {
+    return /\b(?:je\s+suis\s+)?(?:occup[eé]e?|en\s+route|j['’]arrive|je\s+viens|je\s+suis\s+l[aà]|je\s+te\s+recontacte|je\s+te\s+rappelle|je\s+réponds?\s+(?:après|plus\s+tard)|je\s+parle\s+après|je\s+finis\s+(?:ça|un\s+truc)\s+et\s+je\s+te\s+réponds?)\b/i.test(text);
+}
+
+function cancelDmFollowups(jid) {
+    for (const [messageId, followup] of pendingDmFollowups) {
+        if (followup.jid !== jid) continue;
+        const timer = dmFollowupTimers.get(messageId);
+        if (timer) clearTimeout(timer);
+        dmFollowupTimers.delete(messageId);
+        pendingDmFollowups.delete(messageId);
+    }
+}
+
 async function generateReply(prompt, history, speaker, messageText, config) {
     if (!hasGeminiApiKey(config)) {
         throw new Error('Clé Gemini absente de la configuration.');
@@ -598,6 +614,57 @@ export default function setupCeliaAIHandler(celia, config) {
         publishDailyStatus(celia, config, statusContacts)
             .catch(error => console.error('[Célia statut] Publication impossible:', error.message));
     }
+    const scheduleDmFollowup = (chatId, jid, messageId, historyKey, speaker) => {
+        if (config.DM_FOLLOWUP_ENABLED === false || !messageId) return;
+        const followupKey = `${chatId}:${messageId}`;
+        pendingDmFollowups.set(followupKey, { chatId, jid, historyKey, speaker, read: false });
+    };
+    celia.ev.on('messages.update', updates => {
+        for (const item of updates || []) {
+            if (!item.key?.fromMe || !item.key?.remoteJid || item.key.remoteJid.endsWith('@g.us')) continue;
+            const status = Number(item.update?.status);
+            if (status < 4) continue; // WhatsApp READ acknowledgement
+            const followupKey = `${item.key.remoteJid}:${item.key.id}`;
+            const followup = pendingDmFollowups.get(followupKey);
+            if (!followup || followup.read) continue;
+            followup.read = true;
+            const delayMs = Math.max(60_000, Number(config.DM_FOLLOWUP_DELAY_MS) || 2 * 60 * 60 * 1000);
+            const timer = setTimeout(async () => {
+                dmFollowupTimers.delete(followupKey);
+                if (pendingDmFollowups.get(followupKey) !== followup) return;
+                try {
+                    promptPromise ||= readFile(promptPath, 'utf8');
+                    const prompt = await promptPromise;
+                    const history = histories.get(followup.historyKey) || [];
+                    const answer = await generateReply(
+                        `${prompt}\n\nRELANCE PRIVÉE\nLa personne a lu le dernier message sans répondre. Décide si une petite relance est naturelle dans ce contexte. N'insiste pas, ne reproche rien et ne parle jamais des accusés de lecture. Si la conversation ne demande aucune suite, si la personne avait dit qu'elle était occupée, qu'elle arrivait ou qu'elle répondrait plus tard, réponds exactement [SKIP]. Sinon, écris un seul message bref et léger.`,
+                        history,
+                        followup.speaker,
+                        'Évalue si une relance discrète convient maintenant.',
+                        config,
+                    );
+                    if (pendingDmFollowups.get(followupKey) !== followup) return;
+                    if (!answer || /^\[SKIP\]$/i.test(answer.trim())) {
+                        pendingDmFollowups.delete(followupKey);
+                        return;
+                    }
+                    const reply = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
+                    await celia.sendMessage(followup.chatId, { text: reply });
+                    pendingDmFollowups.delete(followupKey);
+                    histories.set(followup.historyKey, [
+                        ...history,
+                        { role: 'user', parts: [{ text: `${followup.speaker}: [a lu sans répondre]` }] },
+                        { role: 'model', parts: [{ text: reply }] },
+                    ].slice(-MAX_HISTORY));
+                } catch (error) {
+                    pendingDmFollowups.delete(followupKey);
+                    console.error('[Célia DM] Relance impossible:', error.message);
+                }
+            }, delayMs);
+            timer.unref?.();
+            dmFollowupTimers.set(followupKey, timer);
+        }
+    });
     const scheduleQuietCheck = groupId => {
         clearTimeout(groupIdleTimers.get(groupId));
         const timer = setTimeout(async () => {
@@ -655,6 +722,7 @@ export default function setupCeliaAIHandler(celia, config) {
                     .map(normalizeJid);
                 const senderJid = senderIds[0];
                 if (!senderJid) continue;
+                cancelDmFollowups(senderJid);
 
                 try {
                     const registrations = await getRegistrations();
@@ -732,6 +800,7 @@ export default function setupCeliaAIHandler(celia, config) {
                             }
                         }
                     }
+                    const hasDeferredReply = hasBusyCommitment(text);
                     if ((dmImage || dmSticker) && hasGeminiApiKey(config)) {
                         try {
                             let image = await downloadMediaMessage(message, 'buffer', {}, {
@@ -812,15 +881,17 @@ export default function setupCeliaAIHandler(celia, config) {
                             const reply = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
                             const sendAsAudio = reply.length >= 18 && Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
                             const audio = sendAsAudio ? await generateVoice(reply, config) : null;
+                            let sentReply;
                             if (audio) {
                                 const opusAudio = await toOpusVoiceNote(audio);
                                 await celia.sendPresenceUpdate('recording', chatId);
-                                await celia.sendMessage(chatId, opusAudio
+                                sentReply = await celia.sendMessage(chatId, opusAudio
                                     ? { audio: opusAudio, mimetype: 'audio/ogg; codecs=opus', ptt: true }
                                     : { audio, mimetype: 'audio/wav', ptt: false }, { quoted: message });
                             } else {
-                                await celia.sendMessage(chatId, { text: reply }, { quoted: message });
+                                sentReply = await celia.sendMessage(chatId, { text: reply }, { quoted: message });
                             }
+                            if (!hasDeferredReply) scheduleDmFollowup(chatId, senderJid, sentReply?.key?.id, historyKey, speaker);
                             if (Math.random() < (config.STICKER_REPLY_CHANCE ?? 0.72)) {
                                 await celia.sendMessage(chatId, { sticker: await makeSticker() });
                             }
