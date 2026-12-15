@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -59,7 +59,8 @@ function getMessageText(message) {
 }
 
 function normalizeJid(jid = '') {
-    return jid.replace(/:\d+(?=@)/, '');
+    const value = String(jid || '').trim().replace(/:\d+(?=@)/, '');
+    return value && !value.includes('@') ? `${value}@s.whatsapp.net` : value;
 }
 
 function getContext(message) {
@@ -71,12 +72,62 @@ function getContext(message) {
         || {};
 }
 
-function isTriggered(message, text, botJid) {
+function isTriggered(message, text, botJids) {
     const context = getContext(message);
-    const bot = normalizeJid(botJid);
-    const mentionsBot = (context.mentionedJid || []).some(jid => normalizeJid(jid) === bot);
-    const repliedToBot = normalizeJid(context.participant || '') === bot;
+    const botIds = botJids instanceof Set ? botJids : new Set([normalizeJid(botJids || '')]);
+    const mentionsBot = (context.mentionedJid || []).some(jid => botIds.has(normalizeJid(jid)));
+    const repliedToBot = botIds.has(normalizeJid(context.participant || ''));
     return mentionsBot || repliedToBot || /\bc[eé]lia\b/i.test(text);
+}
+
+function getBotJids(celia) {
+    const user = celia.user || {};
+    return new Set([user.id, user.lid, user.phoneNumber]
+        .filter(value => typeof value === 'string' && value)
+        .map(normalizeJid));
+}
+
+const registrationsPath = fileURLToPath(new URL('./data/registered-users.json', import.meta.url));
+let registrationsPromise;
+
+async function getRegistrations() {
+    registrationsPromise ||= readFile(registrationsPath, 'utf8')
+        .then(content => {
+            const stored = JSON.parse(content);
+            return new Map((Array.isArray(stored) ? stored : []).map(entry => {
+                if (typeof entry === 'string') return [normalizeJid(entry), { jid: normalizeJid(entry), aliases: [normalizeJid(entry)], name: '' }];
+                const jid = normalizeJid(entry?.jid || '');
+                return jid ? [jid, { ...entry, jid, aliases: [...new Set([jid, ...(entry.aliases || []).map(normalizeJid)])] }] : null;
+            }).filter(Boolean));
+        })
+        .catch(async error => {
+            if (error.code !== 'ENOENT') console.error('[Célia inscriptions] Lecture impossible:', error.message);
+            return new Map();
+        });
+    return registrationsPromise;
+}
+
+async function saveRegistrations(registrations) {
+    await mkdir(new URL('./data/', import.meta.url), { recursive: true });
+    const temporaryPath = `${registrationsPath}.tmp`;
+    await writeFile(temporaryPath, JSON.stringify([...registrations.values()], null, 2), { mode: 0o600 });
+    await rename(temporaryPath, registrationsPath);
+}
+
+function findRegisteredContact(registrations, ids) {
+    const wanted = new Set(ids.map(normalizeJid));
+    for (const contact of registrations.values()) {
+        if ((contact.aliases || [contact.jid]).some(alias => wanted.has(normalizeJid(alias)))) return contact;
+    }
+    return null;
+}
+
+function isRegistrationMessage(text) {
+    return /^(?:s['’]inscrire|inscrire|register|je m['’]inscris)$/i.test(text.trim());
+}
+
+function isUnregistrationMessage(text) {
+    return /^(?:se d[eé]sinscrire|d[eé]sinscrire|stop)$/i.test(text.trim());
 }
 
 async function generateReply(prompt, history, speaker, messageText, config) {
@@ -342,18 +393,107 @@ export default function setupCeliaAIHandler(celia, config) {
     celia.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return;
         for (const message of messages || []) {
-            const groupId = message.key?.remoteJid;
+            const chatId = message.key?.remoteJid;
             const messageId = message.key?.id;
-            if (!groupId?.endsWith('@g.us') || !messageId || message.key.fromMe) continue;
-            if (seenMessages.has(messageId)) continue;
-            seenMessages.add(messageId);
+            if (!chatId || !messageId || message.key.fromMe) continue;
+
+            if (config.AUTO_READ_MESSAGES !== false && config.AUTO_READ_GROUP_MESSAGES !== false
+                && typeof celia.readMessages === 'function') {
+                celia.readMessages([message.key]).catch(error => console.error('[Célia] Lecture auto impossible:', error.message));
+            }
+
+            const dedupeKey = `${chatId}:${messageId}`;
+            if (seenMessages.has(dedupeKey)) continue;
+            seenMessages.add(dedupeKey);
             if (seenMessages.size > 5000) seenMessages.clear();
 
             if (isViewOnce(message.message)) continue;
-            if (config.AUTO_READ_GROUP_MESSAGES !== false && typeof celia.readMessages === 'function') {
-                celia.readMessages([message.key]).catch(error => console.error('[Célia] Lecture auto impossible:', error.message));
-            }
+
+            const isGroup = chatId.endsWith('@g.us');
             let text = getMessageText(message.message).trim();
+            if (!isGroup) {
+                const senderIds = [message.key.remoteJid, message.key.remoteJidAlt, message.key.participant, message.key.participantAlt]
+                    .filter(value => typeof value === 'string' && value)
+                    .map(normalizeJid);
+                const senderJid = senderIds[0];
+                if (!senderJid) continue;
+
+                try {
+                    const registrations = await getRegistrations();
+                    const registeredContact = findRegisteredContact(registrations, senderIds);
+                    if (isRegistrationMessage(text)) {
+                        const contact = registeredContact || {
+                            jid: senderJid,
+                            aliases: [],
+                            name: String(message.pushName || '').trim().slice(0, 100),
+                            registeredAt: new Date().toISOString(),
+                        };
+                        contact.aliases = [...new Set([...contact.aliases, ...senderIds])];
+                        if (!contact.name && message.pushName) contact.name = String(message.pushName).trim().slice(0, 100);
+                        contact.phone = senderIds.find(jid => jid.endsWith('@s.whatsapp.net'))?.split('@')[0] || contact.phone || '';
+                        registrations.set(contact.jid, contact);
+                        await saveRegistrations(registrations);
+                        registrationsPromise = Promise.resolve(registrations);
+                        await celia.sendMessage(chatId, { text: `C’est noté${contact.name ? `, ${contact.name}` : ''} ! Tu es inscrit·e et je peux maintenant te répondre ici.` }, { quoted: message });
+                        continue;
+                    }
+                    if (isUnregistrationMessage(text)) {
+                        if (!registeredContact) {
+                            await celia.sendMessage(chatId, { text: 'Tu n’étais pas inscrit·e aux discussions privées.' }, { quoted: message });
+                            continue;
+                        }
+                        registrations.delete(registeredContact.jid);
+                        await saveRegistrations(registrations);
+                        registrationsPromise = Promise.resolve(registrations);
+                        await celia.sendMessage(chatId, { text: 'C’est noté, je ne répondrai plus à tes messages privés.' }, { quoted: message });
+                        continue;
+                    }
+                    if (!registeredContact) {
+                        const lastNotice = lastAuthorResponses.get(`registration:${senderJid}`) || 0;
+                        if (Date.now() - lastNotice > 60 * 60 * 1000) {
+                            lastAuthorResponses.set(`registration:${senderJid}`, Date.now());
+                            await celia.sendMessage(chatId, { text: 'Pour discuter avec moi en privé, envoie simplement « s’inscrire ». Pour arrêter, envoie « stop ».' }, { quoted: message });
+                        }
+                        continue;
+                    }
+                    if (!text) continue;
+
+                    const dmCooldownKey = `dm:${senderJid}`;
+                    const dmCooldown = config.DM_REPLY_COOLDOWN_MS ?? 2500;
+                    if (Date.now() - (lastResponses.get(dmCooldownKey) || 0) < dmCooldown) continue;
+                    lastResponses.set(dmCooldownKey, Date.now());
+
+                    try {
+                        promptPromise ||= readFile(promptPath, 'utf8');
+                        const prompt = await promptPromise;
+                        const historyKey = `dm:${registeredContact.jid}`;
+                        const history = histories.get(historyKey) || [];
+                        const speaker = registeredContact.name || message.pushName || senderJid.split('@')[0] || 'Toi';
+                        await celia.sendPresenceUpdate('composing', chatId);
+                        const answer = await generateReply(prompt, history, speaker, text, config);
+                        if (!answer) {
+                            await celia.sendPresenceUpdate('paused', chatId);
+                            continue;
+                        }
+                        const reply = answer.slice(0, 1800);
+                        await celia.sendMessage(chatId, { text: reply }, { quoted: message });
+                        await celia.sendPresenceUpdate('paused', chatId);
+                        histories.set(historyKey, [
+                            ...history,
+                            { role: 'user', parts: [{ text: `${speaker}: ${text}` }] },
+                            { role: 'model', parts: [{ text: reply }] },
+                        ].slice(-MAX_HISTORY));
+                    } catch (error) {
+                        await celia.sendPresenceUpdate('paused', chatId).catch(() => {});
+                        console.error('[Célia DM] Erreur de réponse:', error.message);
+                    }
+                } catch (error) {
+                    console.error('[Célia inscriptions] Traitement impossible:', error.message);
+                }
+                continue;
+            }
+
+            const groupId = chatId;
             if (!text) {
                 const audioMessage = unwrapMessage(message.message).audioMessage;
                 if (audioMessage && config.GEMINI_API_KEY) {
@@ -373,10 +513,10 @@ export default function setupCeliaAIHandler(celia, config) {
                 }
             }
             const imageMessage = unwrapMessage(message.message).imageMessage;
-            const botJid = celia.user?.id;
-            if (!botJid) continue;
+            const botJids = getBotJids(celia);
+            if (!botJids.size) continue;
 
-            const triggered = isTriggered(message, text, botJid);
+            const triggered = isTriggered(message, text, botJids);
             const senderJid = normalizeJid(message.key.participant || '');
             const randomChance = config.RANDOM_GROUP_REPLY_CHANCE ?? 0.035;
             const authorCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90000;
@@ -407,7 +547,7 @@ export default function setupCeliaAIHandler(celia, config) {
 
             if (triggered) {
                 try {
-                    if (await handleAdminIntent(celia, message, text, botJid)) continue;
+                    if (await handleAdminIntent(celia, message, text, [...botJids][0])) continue;
                 } catch (error) {
                     console.error('[Célia groupe] Vérification de commande impossible:', error.message);
                     await celia.sendMessage(groupId, { text: 'Je n’ai pas pu vérifier les droits ou faire cette action.' }, { quoted: message });

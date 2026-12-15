@@ -403,10 +403,13 @@ setInterval(() => {
     saveActiveSessions();
 }, 1000 * 60 * 5);
 
-process.on('SIGINT', () => {
+const shutdown = () => {
     saveActiveSessions();
     process.exit(0);
-});
+};
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
 
 app.listen(port, config.HOST, async () => {
     console.log(`🌐 Serveur démarré sur le port ${port}`);
