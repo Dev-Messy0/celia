@@ -75,9 +75,32 @@ function requireAdmin(req, res, next) {
 app.use('/api/admin', requireAdmin);
 app.use(['/pair', '/sessions'], requireAdmin);
 const connectAttempts = new Map();
+const reconnectTimers = new Map();
+const reconnectAttempts = new Map();
 function validatePhoneNumber(value) {
     const number = String(value || '').replace(/[\s()+-]/g, '');
     return /^\d{8,15}$/.test(number) ? number : null;
+}
+
+function scheduleSessionReconnect(phoneNumber, reason = 'connexion interrompue') {
+    const sessionName = `session_${phoneNumber.replace(/[^0-9]/g, '')}`;
+    if (reconnectTimers.has(sessionName)) return;
+    const attempt = reconnectAttempts.get(sessionName) || 0;
+    const waitMs = Math.min(60_000, 5_000 * (2 ** Math.min(attempt, 4)));
+    console.warn(`[${phoneNumber}] Nouvelle tentative de connexion ${attempt + 1} dans ${Math.ceil(waitMs / 1000)} s (${reason}).`);
+    const timer = setTimeout(async () => {
+        reconnectTimers.delete(sessionName);
+        if (global.celiaSockets[sessionName]) return;
+        try {
+            await startCeliaBot(phoneNumber);
+        } catch (error) {
+            reconnectAttempts.set(sessionName, attempt + 1);
+            console.error(`[${phoneNumber}] Le redémarrage du socket a échoué: ${error.message}`);
+            scheduleSessionReconnect(phoneNumber, error.name || 'erreur de démarrage');
+        }
+    }, waitMs);
+    timer.unref?.();
+    reconnectTimers.set(sessionName, timer);
 }
 
 function allowConnectionAttempt(req, res) {
@@ -263,19 +286,30 @@ async function startCeliaBot(phoneNumber, isPairing = false) {
                 phoneNumber: phoneNumber.replace(/\D/g, ''), status: 'disconnected', updatedAt: Date.now(),
             };
             delete global.celiaQrCodes[sessionName];
-            let reason = new Boom(lastDisconnect?.error)?.output.statusCode;
-            if (global.celiaSessions?.has(phoneNumber)) {
-                global.celiaSessions.delete(phoneNumber);
-                saveActiveSessions();
-                console.log(`❌ [${phoneNumber}] Déconnecté`);
-            }
+            const reason = lastDisconnect?.error ? new Boom(lastDisconnect.error).output.statusCode : undefined;
+            const wasActive = global.celiaSessions?.has(phoneNumber) || Boolean(state.creds?.registered);
             if (global.celiaSockets[sessionName]) delete global.celiaSockets[sessionName];
-            if (reason !== DisconnectReason.loggedOut) {
-                console.log(`🔄 [${phoneNumber}] Reconnexion dans 5s...`);
-                setTimeout(() => startCeliaBot(phoneNumber), 5000);
+            if (reason === DisconnectReason.loggedOut) {
+                reconnectAttempts.delete(sessionName);
+                const pendingReconnect = reconnectTimers.get(sessionName);
+                if (pendingReconnect) clearTimeout(pendingReconnect);
+                reconnectTimers.delete(sessionName);
+                global.celiaSessions?.delete(phoneNumber);
+                saveActiveSessions();
+                console.log(`❌ [${phoneNumber}] Session déconnectée explicitement (logout).`);
+            } else if (wasActive) {
+                global.celiaSessions?.set(phoneNumber, true);
+                saveActiveSessions();
+                scheduleSessionReconnect(phoneNumber, `code ${reason ?? 'inconnu'}`);
+            } else {
+                console.log(`⚠️ [${phoneNumber}] Connexion fermée avant la fin de l’appairage.`);
             }
 
         } else if (connection === "open") {
+            reconnectAttempts.delete(sessionName);
+            const pendingReconnect = reconnectTimers.get(sessionName);
+            if (pendingReconnect) clearTimeout(pendingReconnect);
+            reconnectTimers.delete(sessionName);
             delete global.celiaQrCodes[sessionName];
             global.celiaConnectionStates[sessionName] = {
                 phoneNumber: phoneNumber.replace(/\D/g, ''), status: 'connected', updatedAt: Date.now(),

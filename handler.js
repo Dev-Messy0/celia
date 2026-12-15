@@ -30,6 +30,7 @@ const diagnostics = global.celiaDiagnostics ||= {
 };
 const ownMessagesPath = fileURLToPath(new URL('./data/celia-own-messages.txt', import.meta.url));
 let ownMessagesLoaded;
+const attachedCeliaSockets = new WeakSet();
 // Keep twenty complete user/assistant exchanges so callbacks and older turns
 // stay available without sending an unbounded transcript to the model.
 const MAX_HISTORY = 40;
@@ -792,6 +793,8 @@ function toOpusVoiceNote(wavBuffer) {
 }
 
 export default function setupCeliaAIHandler(celia, config) {
+    if (attachedCeliaSockets.has(celia)) return;
+    attachedCeliaSockets.add(celia);
     diagnostics.handlerAttached += 1;
     diagnostics.lastStage = 'handler_attached';
     let promptPromise;
