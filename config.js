@@ -1,7 +1,7 @@
 const config = {
   BOT_NAME: "Célia",
-  OWNER_NUMBER: "",
-  OWNERS: [],
+  OWNER_NUMBER: "24166230950",
+  OWNERS: ["24166230950@s.whatsapp.net"],
   WA_CHANELL: "",
   HOST: "0.0.0.0",
   PORT: 3777,
@@ -15,7 +15,7 @@ const config = {
   GEMINI_MODEL: "gemini-3.5-flash-lite",
   GEMINI_TRANSCRIBE_MODEL: "gemini-3.8-flash",
   GEMINI_TTS_MODEL: "gemini-3.8-flash-tts",
-  GEMINI_TTS_VOICE: "Leda",
+  GEMINI_TTS_VOICE: "Aoede",
   AUDIO_REPLY_CHANCE: 0.32,
   STICKER_REPLY_CHANCE: 0.72,
   AUTO_READ_GROUP_MESSAGES: true,

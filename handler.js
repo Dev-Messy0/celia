@@ -13,10 +13,21 @@ const lastAuthorResponses = new Map();
 const groupIdleTimers = new Map();
 const recentGroupMessages = new Map();
 const seenMessages = new Set();
+const replyQueues = new Map();
 const MAX_HISTORY = 8;
-const GROUP_COOLDOWN_MS = 2500;
 let stickerCache;
 let geminiKeyCursor = 0;
+
+async function enqueueReply(chatId, task) {
+    const previous = replyQueues.get(chatId) || Promise.resolve();
+    const next = previous.catch(() => {}).then(task);
+    replyQueues.set(chatId, next);
+    try {
+        return await next;
+    } finally {
+        if (replyQueues.get(chatId) === next) replyQueues.delete(chatId);
+    }
+}
 
 function getGeminiApiKeys(config) {
     return [...new Set([...(Array.isArray(config.GEMINI_API_KEYS) ? config.GEMINI_API_KEYS : []), config.GEMINI_API_KEY]
@@ -458,7 +469,20 @@ export default function setupCeliaAIHandler(celia, config) {
 
                 try {
                     const registrations = await getRegistrations();
-                    const registeredContact = findRegisteredContact(registrations, senderIds);
+                    let registeredContact = findRegisteredContact(registrations, senderIds);
+                    const isOwner = checkIsOwner(senderJid, senderIds.find(jid => jid.endsWith('@s.whatsapp.net'))?.split('@')[0], message, celia);
+                    if (isOwner && !registeredContact) {
+                        registeredContact = {
+                            jid: senderJid,
+                            aliases: senderIds,
+                            name: String(message.pushName || 'Messy').trim().slice(0, 100),
+                            phone: '24166230950',
+                            registeredAt: new Date().toISOString(),
+                        };
+                        registrations.set(registeredContact.jid, registeredContact);
+                        await saveRegistrations(registrations);
+                        registrationsPromise = Promise.resolve(registrations);
+                    }
                     if (isRegistrationMessage(text)) {
                         const contact = registeredContact || {
                             jid: senderJid,
@@ -476,6 +500,10 @@ export default function setupCeliaAIHandler(celia, config) {
                         continue;
                     }
                     if (isUnregistrationMessage(text)) {
+                        if (isOwner) {
+                            await celia.sendMessage(chatId, { text: 'Tu es propriétaire, je reste disponible pour toi.' }, { quoted: message });
+                            continue;
+                        }
                         if (!registeredContact) {
                             await celia.sendMessage(chatId, { text: 'Tu n’étais pas inscrit·e aux discussions privées.' }, { quoted: message });
                             continue;
@@ -525,32 +553,26 @@ export default function setupCeliaAIHandler(celia, config) {
                     }
                     if (!text) continue;
 
-                    const dmCooldownKey = `dm:${senderJid}`;
-                    const dmCooldown = config.DM_REPLY_COOLDOWN_MS ?? 2500;
-                    if (Date.now() - (lastResponses.get(dmCooldownKey) || 0) < dmCooldown) continue;
-                    lastResponses.set(dmCooldownKey, Date.now());
-
                     try {
-                        promptPromise ||= readFile(promptPath, 'utf8');
-                        const prompt = await promptPromise;
                         const historyKey = `dm:${registeredContact.jid}`;
-                        const history = histories.get(historyKey) || [];
                         const speaker = registeredContact.name || message.pushName || senderJid.split('@')[0] || 'Toi';
-                        await celia.sendPresenceUpdate('composing', chatId);
-                        const dmPrompt = `${prompt}\n\nCONVERSATION PRIVÉE APRÈS INSCRIPTION\nCette personne s’est inscrite explicitement aux échanges privés. Tu peux répondre normalement à ses DM. Ne lui demande pas une autorisation supplémentaire, ne la menace pas de blocage et ne prétends pas que les DM sont interdits. Garde ta personnalité habituelle.`;
-                        const answer = await generateReply(dmPrompt, history, speaker, text, config);
-                        if (!answer) {
-                            await celia.sendPresenceUpdate('paused', chatId);
-                            continue;
-                        }
-                        const reply = answer.slice(0, 1800);
-                        await celia.sendMessage(chatId, { text: reply }, { quoted: message });
+                        await enqueueReply(chatId, async () => {
+                            promptPromise ||= readFile(promptPath, 'utf8');
+                            const prompt = await promptPromise;
+                            const history = histories.get(historyKey) || [];
+                            await celia.sendPresenceUpdate('composing', chatId);
+                            const dmPrompt = `${prompt}\n\nCONVERSATION PRIVÉE APRÈS INSCRIPTION\nCette personne s’est inscrite explicitement aux échanges privés. Tu peux répondre normalement à ses DM. Ne lui demande pas une autorisation supplémentaire, ne la menace pas de blocage et ne prétends pas que les DM sont interdits. Garde ta personnalité habituelle.`;
+                            const answer = await generateReply(dmPrompt, history, speaker, text, config);
+                            if (!answer) return;
+                            const reply = answer.slice(0, 1800);
+                            await celia.sendMessage(chatId, { text: reply }, { quoted: message });
+                            histories.set(historyKey, [
+                                ...history,
+                                { role: 'user', parts: [{ text: `${speaker}: ${text}` }] },
+                                { role: 'model', parts: [{ text: reply }] },
+                            ].slice(-MAX_HISTORY));
+                        });
                         await celia.sendPresenceUpdate('paused', chatId);
-                        histories.set(historyKey, [
-                            ...history,
-                            { role: 'user', parts: [{ text: `${speaker}: ${text}` }] },
-                            { role: 'model', parts: [{ text: reply }] },
-                        ].slice(-MAX_HISTORY));
                     } catch (error) {
                         await celia.sendPresenceUpdate('paused', chatId).catch(() => {});
                         console.error('[Célia DM] Erreur de réponse:', error.message);
@@ -625,11 +647,12 @@ export default function setupCeliaAIHandler(celia, config) {
             }
 
             const now = Date.now();
-            const responseCooldown = triggered ? GROUP_COOLDOWN_MS : (config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90000);
-            if (now - (lastResponses.get(groupId) || 0) < responseCooldown) continue;
+            const responseCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90000;
+            if (!triggered && now - (lastResponses.get(groupId) || 0) < responseCooldown) continue;
             lastResponses.set(groupId, now);
             if (senderJid) lastAuthorResponses.set(senderJid, now);
 
+            await enqueueReply(groupId, async () => {
             try {
                 promptPromise ||= readFile(promptPath, 'utf8');
                 const prompt = await promptPromise;
@@ -638,7 +661,7 @@ export default function setupCeliaAIHandler(celia, config) {
                     ? text
                     : `${text}\n\nTu n’es pas obligée de répondre à ce message. Réponds seulement si une intervention courte et naturelle convient; sinon réponds exactement [SKIP].`;
                 const answer = await generateReply(prompt, history, speaker, messageForModel, config);
-                if (!answer || (!triggered && /^\[SKIP\]$/i.test(answer.trim()))) continue;
+                if (!answer || (!triggered && /^\[SKIP\]$/i.test(answer.trim()))) return;
 
                 const trimmedAnswer = answer.slice(0, 1800);
                 await celia.sendPresenceUpdate('composing', groupId);
@@ -655,7 +678,7 @@ export default function setupCeliaAIHandler(celia, config) {
                 }
 
                 if (Math.random() < config.STICKER_REPLY_CHANCE) {
-                    await celia.sendMessage(groupId, { sticker: await makeSticker() }, { quoted: message });
+                    await celia.sendMessage(groupId, { sticker: await makeSticker() });
                 }
                 await celia.sendPresenceUpdate('paused', groupId);
 
@@ -672,6 +695,7 @@ export default function setupCeliaAIHandler(celia, config) {
                     await celia.sendMessage(groupId, { text: 'Je n’arrive pas à répondre pour le moment. Réessaie dans un instant.' }, { quoted: message }).catch(() => {});
                 }
             }
+            });
         }
     });
 }

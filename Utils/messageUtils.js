@@ -87,14 +87,27 @@ export function getQuotedMessage(m) {
  * Vérifie si un utilisateur est owner
  */
 export function checkIsOwner(senderJid, senderNumber, m, dvmsy) {
-    const ownerNums = [config.OWNER_NUMBER].filter(Boolean);
-    const owners = config.OWNERS || [];
-    const normalize = jid => String(jid || '').replace(/:\d+(?=@)/, '');
-    
-    return ownerNums.includes(senderNumber) ||
-           owners.some(owner => normalize(owner) === normalize(senderJid)) ||
-           m?.key?.fromMe ||
-           (dvmsy?.user && normalize(senderJid) === normalize(dvmsy.user.id));
+    const normalizeJid = value => String(value || '').trim().replace(/:\d+(?=@)/, '').toLowerCase();
+    const digits = value => String(value || '').replace(/\D/g, '');
+    const configuredOwners = config.OWNERS || [];
+    const owners = configuredOwners.map(normalizeJid);
+    const ownerNumbers = [config.OWNER_NUMBER, ...configuredOwners.map(owner => String(owner).split('@')[0])]
+        .map(digits).filter(Boolean);
+    const candidates = [
+        senderJid,
+        senderNumber,
+        m?.key?.participant,
+        m?.key?.participantAlt,
+        m?.key?.remoteJid,
+        m?.key?.remoteJidAlt,
+    ].filter(Boolean).map(normalizeJid);
+    const privateCandidates = candidates.filter(jid => !jid.endsWith('@g.us'));
+    const candidateNumbers = privateCandidates.map(jid => digits(jid.split('@')[0])).filter(Boolean);
+
+    return privateCandidates.some(jid => owners.includes(jid))
+        || candidateNumbers.some(number => ownerNumbers.includes(number))
+        || m?.key?.fromMe
+        || Boolean(dvmsy?.user && privateCandidates.includes(normalizeJid(dvmsy.user.id)));
 }
 
 /**
