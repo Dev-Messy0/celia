@@ -232,6 +232,11 @@ function isTriggered(message, text, botJids) {
     return mentionsBot || repliedToBot || nameCalled;
 }
 
+function isExplicitAudioReplyRequest(text) {
+    return /\b(?:envoie(?:-moi|\s+)?|envoyer|fais(?:-moi|\s+)?|faire|r[eé]ponds?|r[eé]pondre|parle|parler|dis(?:-moi|\s+)?|donne(?:-moi|\s+)?)\b[\s\S]{0,55}\b(?:un\s+)?(?:audio|vocal|message\s+vocal|note\s+vocale)\b/i.test(text)
+        || /\b(?:r[eé]ponds?|parle|dis)\b[\s\S]{0,40}\b(?:en\s+audio|en\s+vocal|vocalement)\b/i.test(text);
+}
+
 async function loadOwnMessages() {
     ownMessagesLoaded ||= readFile(ownMessagesPath, 'utf8').then(contents => {
         for (const encoded of contents.split('\n').filter(Boolean)) {
@@ -1300,7 +1305,8 @@ export default function setupCeliaAIHandler(celia, config) {
                             promptPromise ||= readFile(promptPath, 'utf8');
                             const prompt = await promptPromise;
                             const history = await loadConversationHistory(historyKey);
-                            const wantsAudio = Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
+                            const explicitAudioRequest = isExplicitAudioReplyRequest(text);
+                            const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
                             await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', chatId);
                             const dmPrompt = `${prompt}\n\nCONVERSATION PRIVÉE APRÈS INSCRIPTION\nCette personne s’est inscrite explicitement aux échanges privés. Tu peux répondre normalement à ses DM. Ne lui demande pas une autorisation supplémentaire, ne la menace pas de blocage et ne prétends pas que les DM sont interdits. Garde ta personnalité habituelle.`;
                             const dmMessageText = `${text}${await ownMessageReference(message, text, history, celia)}`;
@@ -1310,7 +1316,7 @@ export default function setupCeliaAIHandler(celia, config) {
                                 return;
                             }
                             const reply = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
-                            const sendAsAudio = reply.length >= 18 && wantsAudio;
+                            const sendAsAudio = explicitAudioRequest || (reply.length >= 18 && wantsAudio);
                             const audio = sendAsAudio ? await generateVoice(reply, config) : null;
                             let sentReply;
                             if (audio) {
@@ -1321,7 +1327,10 @@ export default function setupCeliaAIHandler(celia, config) {
                                     : { audio, mimetype: 'audio/wav', ptt: false }, { quoted: message });
                             } else {
                                 await celia.sendPresenceUpdate('composing', chatId);
-                                sentReply = await celia.sendMessage(chatId, { text: reply }, { quoted: message });
+                                const fallbackText = explicitAudioRequest
+                                    ? `${reply}\n\nJe n’ai pas réussi à joindre l’audio cette fois.`
+                                    : reply;
+                                sentReply = await celia.sendMessage(chatId, { text: fallbackText }, { quoted: message });
                             }
                             diagnostics.repliesSent += 1;
                             diagnostics.lastStage = 'dm_reply_sent';
@@ -1405,10 +1414,11 @@ export default function setupCeliaAIHandler(celia, config) {
             recentGroupMessages.set(groupId, recent.slice(-12));
             scheduleQuietCheck(groupId);
 
+            const explicitAudioRequest = isExplicitAudioReplyRequest(text);
             const randomEligible = senderJid
                 && Date.now() - (lastAuthorResponses.get(senderJid) || 0) >= authorCooldown
                 && Math.random() < randomChance;
-            if (!triggered && !randomEligible) {
+            if (!triggered && !randomEligible && !explicitAudioRequest) {
                 diagnostics.groupIgnored += 1;
                 diagnostics.lastStage = 'group_not_triggered';
                 continue;
@@ -1426,7 +1436,7 @@ export default function setupCeliaAIHandler(celia, config) {
 
             const now = Date.now();
             const responseCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90000;
-            if (!triggered && now - (lastResponses.get(groupId) || 0) < responseCooldown) continue;
+            if (!triggered && !explicitAudioRequest && now - (lastResponses.get(groupId) || 0) < responseCooldown) continue;
             lastResponses.set(groupId, now);
             if (senderJid) lastAuthorResponses.set(senderJid, now);
 
@@ -1451,16 +1461,16 @@ export default function setupCeliaAIHandler(celia, config) {
                 const messageForModel = triggered
                     ? `${groupContext}MESSAGE ACTUEL ADRESSÉ À CÉLIA : ${text}${ownReference}`
                     : `${groupContext}MESSAGE ACTUEL : ${text}${ownReference}\n\nTu n’es pas obligée de répondre à ce message. Réponds seulement si une intervention courte et naturelle convient; sinon réponds exactement [SKIP].`;
-                const wantsAudio = Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
+                const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
                 await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', groupId);
                 const answer = await generateReply(prompt, history, speaker, messageForModel, config);
-                if (!answer || (!triggered && /^\[SKIP\]$/i.test(answer.trim()))) {
+                if (!answer || (!triggered && !explicitAudioRequest && /^\[SKIP\]$/i.test(answer.trim()))) {
                     diagnostics.lastStage = 'group_ai_skipped';
                     await celia.sendPresenceUpdate('paused', groupId);
                     return;
                 }
                 const trimmedAnswer = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
-                const sendAsAudio = trimmedAnswer.length >= 18 && wantsAudio;
+                const sendAsAudio = explicitAudioRequest || (trimmedAnswer.length >= 18 && wantsAudio);
                 const audio = sendAsAudio ? await generateVoice(trimmedAnswer, config) : null;
                 if (audio) {
                     const opusAudio = await toOpusVoiceNote(audio);
@@ -1470,7 +1480,10 @@ export default function setupCeliaAIHandler(celia, config) {
                         : { audio, mimetype: 'audio/wav', ptt: false }, { quoted: message });
                 } else {
                     await celia.sendPresenceUpdate('composing', groupId);
-                    await celia.sendMessage(groupId, { text: trimmedAnswer }, { quoted: message });
+                    const fallbackText = explicitAudioRequest
+                        ? `${trimmedAnswer}\n\nJe n’ai pas réussi à joindre l’audio cette fois.`
+                        : trimmedAnswer;
+                    await celia.sendMessage(groupId, { text: fallbackText }, { quoted: message });
                 }
                 diagnostics.repliesSent += 1;
                 diagnostics.lastStage = 'group_reply_sent';
