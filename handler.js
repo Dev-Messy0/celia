@@ -214,11 +214,6 @@ async function handleAdminIntent(sock, message, text, botJid) {
         }, { quoted: message });
         return true;
     }
-    if (!groupInfo.isBotAdmin) {
-        await sock.sendMessage(groupId, { text: 'Il faut me mettre administratrice pour que je puisse gérer le groupe.' }, { quoted: message });
-        return true;
-    }
-
     if (action === 'invite') {
         const code = await sock.groupInviteCode(groupId);
         await sock.sendMessage(groupId, { text: `Voici le lien du groupe : https://chat.whatsapp.com/${code}\nPartagez-le avec les personnes que vous souhaitez inviter.` }, { quoted: message });
