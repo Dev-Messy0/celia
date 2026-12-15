@@ -8,6 +8,9 @@ import { downloadMediaMessage } from '@whiskeysockets/baileys';
 const promptPath = fileURLToPath(new URL('./system/celia-prompt.txt', import.meta.url));
 const histories = new Map();
 const lastResponses = new Map();
+const lastAuthorResponses = new Map();
+const groupIdleTimers = new Map();
+const recentGroupMessages = new Map();
 const seenMessages = new Set();
 const MAX_HISTORY = 8;
 const GROUP_COOLDOWN_MS = 2500;
@@ -24,13 +27,22 @@ function unwrapMessage(message = {}) {
     let current = message;
     for (let i = 0; i < 5; i++) {
         const wrapped = current.ephemeralMessage?.message
-            || current.viewOnceMessage?.message
-            || current.viewOnceMessageV2?.message
             || current.documentWithCaptionMessage?.message;
         if (!wrapped) break;
         current = wrapped;
     }
     return current;
+}
+
+function isViewOnce(message = {}) {
+    let current = message;
+    for (let i = 0; i < 5; i++) {
+        if (current.viewOnceMessage || current.viewOnceMessageV2 || current.viewOnceMessageV2Extension) return true;
+        const wrapped = current.ephemeralMessage?.message || current.documentWithCaptionMessage?.message;
+        if (!wrapped) return false;
+        current = wrapped;
+    }
+    return false;
 }
 
 function getMessageText(message) {
@@ -49,11 +61,17 @@ function normalizeJid(jid = '') {
     return jid.replace(/:\d+(?=@)/, '');
 }
 
-function isTriggered(message, text, botJid) {
-    const context = unwrapMessage(message.message).extendedTextMessage?.contextInfo
-        || unwrapMessage(message.message).imageMessage?.contextInfo
-        || unwrapMessage(message.message).videoMessage?.contextInfo
+function getContext(message) {
+    const content = unwrapMessage(message.message);
+    return content.extendedTextMessage?.contextInfo
+        || content.imageMessage?.contextInfo
+        || content.videoMessage?.contextInfo
+        || content.audioMessage?.contextInfo
         || {};
+}
+
+function isTriggered(message, text, botJid) {
+    const context = getContext(message);
     const bot = normalizeJid(botJid);
     const mentionsBot = (context.mentionedJid || []).some(jid => normalizeJid(jid) === bot);
     const repliedToBot = normalizeJid(context.participant || '') === bot;
@@ -137,6 +155,95 @@ async function transcribeAudio(audio, mimeType, config) {
     }
 }
 
+async function describeImage(image, mimeType, caption, config) {
+    const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.GEMINI_MODEL)}:generateContent`,
+        {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-goog-api-key': config.GEMINI_API_KEY },
+            body: JSON.stringify({
+                contents: [{ role: 'user', parts: [
+                    { text: `Décris cette image en français pour que Célia comprenne le contexte du groupe. Lis le texte visible si possible. Légende éventuelle : ${caption || '(aucune)'}` },
+                    { inline_data: { mime_type: mimeType, data: image.toString('base64') } },
+                ] }],
+                generationConfig: { maxOutputTokens: 180, temperature: 0.3 },
+            }),
+        },
+    );
+    if (!response.ok) {
+        console.error(`[Célia vision] Gemini HTTP ${response.status}`);
+        return '';
+    }
+    const result = await response.json();
+    return result.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim() || '';
+}
+
+function adminIntent(text) {
+    const value = text.toLocaleLowerCase('fr');
+    if (/\b(lien|invitation)\b/.test(value) && /\b(groupe|partage|envoi|invite)\b/.test(value)) return 'invite';
+    if (/\b(retire|enl[eè]ve|supprime|d[eé]met)\b/.test(value) && /\b(admin|administrat\w*|droits? d['’ ]?admin)\b/.test(value)) return 'demote';
+    if (/\b(promouv\w*|nomm\w*|passe\w*|ajoute\w*)\b/.test(value) && /\b(admin|administrat\w*)\b/.test(value)) return 'promote';
+    if (/\b(exclu\w*|expulse\w*|kick|banni\w*)\b/.test(value)
+        || (/\b(supprime\w*|retire\w*)\b/.test(value)
+            && /\b(personne|quelqu'un|quelqu’un|membre|utilisateur|participant|du groupe|le groupe)\b/.test(value))) return 'remove';
+    return null;
+}
+
+function requestedTargets(message, botJid) {
+    const context = getContext(message);
+    const sender = normalizeJid(message.key?.participant || '');
+    const mentions = (context.mentionedJid || []).map(normalizeJid);
+    const quoted = context.participant && normalizeJid(context.participant);
+    return [...new Set([...mentions, ...(quoted ? [quoted] : [])])]
+        .filter(jid => jid && jid !== sender && jid !== normalizeJid(botJid || ''));
+}
+
+async function handleAdminIntent(sock, message, text, botJid) {
+    const action = adminIntent(text);
+    if (!action) return false;
+    const groupId = message.key.remoteJid;
+    const sender = normalizeJid(message.key.participant || '');
+    const metadata = await sock.groupMetadata(groupId);
+    const senderAlt = normalizeJid(message.key.participantAlt || '');
+    const participant = (metadata.participants || []).find(item => {
+        const ids = [item.id, item.jid, item.phoneNumber].filter(Boolean).map(normalizeJid);
+        return ids.includes(sender) || (senderAlt && ids.includes(senderAlt));
+    });
+    if (!participant || !['admin', 'superadmin'].includes(participant.admin)) {
+        await sock.sendMessage(groupId, {
+            text: "t'es pas admin toi 😌 j'écoute que les admins pour ça",
+            ...(sender ? { mentions: [sender] } : {}),
+        }, { quoted: message });
+        return true;
+    }
+
+    if (action === 'invite') {
+        const code = await sock.groupInviteCode(groupId);
+        await sock.sendMessage(groupId, { text: `Voici le lien du groupe : https://chat.whatsapp.com/${code}\nPartagez-le avec les personnes que vous souhaitez inviter.` }, { quoted: message });
+        return true;
+    }
+
+    const targets = requestedTargets(message, botJid);
+    if (!targets.length) {
+        await sock.sendMessage(groupId, { text: 'Mentionne la personne ou réponds directement à son message pour que je sache qui tu désignes.' }, { quoted: message });
+        return true;
+    }
+    const operation = action === 'promote' ? 'promote' : action === 'demote' ? 'demote' : 'remove';
+    try {
+        await sock.groupParticipantsUpdate(groupId, targets, operation);
+        const labels = {
+            promote: 'D’accord, je lui ai donné les droits administrateur.',
+            demote: 'D’accord, je lui ai retiré les droits administrateur.',
+            remove: 'D’accord, la personne a été exclue du groupe.',
+        };
+        await sock.sendMessage(groupId, { text: labels[operation], mentions: targets }, { quoted: message });
+    } catch (error) {
+        console.error(`[Célia groupe] Action ${operation} impossible:`, error.message);
+        await sock.sendMessage(groupId, { text: 'Je n’ai pas pu faire ça. Vérifie que je suis administratrice du groupe.' }, { quoted: message });
+    }
+    return true;
+}
+
 async function generateVoice(text, config) {
     const apiKey = config.GEMINI_API_KEY;
     if (!apiKey) return null;
@@ -211,6 +318,30 @@ async function makeSticker() {
 
 export default function setupCeliaAIHandler(sock, config) {
     let promptPromise;
+    const scheduleQuietCheck = groupId => {
+        clearTimeout(groupIdleTimers.get(groupId));
+        const timer = setTimeout(async () => {
+            if (Math.random() >= (config.QUIET_GROUP_REPLY_CHANCE ?? 0.25)) return;
+            if (Date.now() - (lastResponses.get(groupId) || 0) < (config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90000)) return;
+            try {
+                promptPromise ||= readFile(promptPath, 'utf8');
+                const prompt = await promptPromise;
+                const history = histories.get(groupId) || [];
+                const recent = recentGroupMessages.get(groupId) || [];
+                if (!history.length && !recent.length) return;
+                const answer = await generateReply(prompt, history, 'Le groupe',
+                    `Le groupe est calme depuis un moment. Voici les derniers messages :\n${recent.slice(-8).join('\n')}\nSi cela semble naturel, lance une petite relance liée à la conversation, en un message court. Sinon réponds exactement [SKIP].`, config);
+                if (!answer || /^\[SKIP\]$/i.test(answer.trim())) return;
+                await sock.sendMessage(groupId, { text: answer.slice(0, 700) });
+                lastResponses.set(groupId, Date.now());
+            } catch (error) {
+                console.error('[Célia] Relance du groupe impossible:', error.message);
+            }
+        }, config.QUIET_GROUP_REPLY_DELAY_MS ?? 30 * 60 * 1000);
+        timer.unref?.();
+        groupIdleTimers.set(groupId, timer);
+    };
+
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return;
         for (const message of messages || []) {
@@ -221,39 +352,87 @@ export default function setupCeliaAIHandler(sock, config) {
             seenMessages.add(messageId);
             if (seenMessages.size > 5000) seenMessages.clear();
 
+            if (isViewOnce(message.message)) continue;
+            if (config.AUTO_READ_GROUP_MESSAGES !== false && typeof sock.readMessages === 'function') {
+                sock.readMessages([message.key]).catch(error => console.error('[Célia] Lecture auto impossible:', error.message));
+            }
             let text = getMessageText(message.message).trim();
             if (!text) {
                 const audioMessage = unwrapMessage(message.message).audioMessage;
-                if (!audioMessage || !config.GEMINI_API_KEY) continue;
-                const fileLength = Number(audioMessage.fileLength || 0);
-                if (fileLength > 15 * 1024 * 1024) continue;
+                if (audioMessage && config.GEMINI_API_KEY) {
+                    const fileLength = Number(audioMessage.fileLength || 0);
+                    if (fileLength > 15 * 1024 * 1024) continue;
+                    try {
+                        const audio = await downloadMediaMessage(message, 'buffer', {}, {
+                            logger: console,
+                            reuploadRequest: sock.updateMediaMessage,
+                        });
+                        const mimeType = String(audioMessage.mimetype || 'audio/ogg').split(';')[0].trim();
+                        text = await transcribeAudio(audio, mimeType, config);
+                    } catch (error) {
+                        console.error('[Célia transcription] Erreur de lecture audio:', error.message);
+                        continue;
+                    }
+                }
+            }
+            const imageMessage = unwrapMessage(message.message).imageMessage;
+            const botJid = sock.user?.id;
+            if (!botJid) continue;
+
+            const triggered = isTriggered(message, text, botJid);
+            const senderJid = normalizeJid(message.key.participant || '');
+            const randomChance = config.RANDOM_GROUP_REPLY_CHANCE ?? 0.035;
+            const authorCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90000;
+            if (imageMessage && config.GEMINI_API_KEY) {
                 try {
-                    const audio = await downloadMediaMessage(message, 'buffer', {}, {
+                    const image = await downloadMediaMessage(message, 'buffer', {}, {
                         logger: console,
                         reuploadRequest: sock.updateMediaMessage,
                     });
-                    const mimeType = String(audioMessage.mimetype || 'audio/ogg').split(';')[0].trim();
-                    text = await transcribeAudio(audio, mimeType, config);
+                    const mimeType = String(imageMessage.mimetype || 'image/jpeg').split(';')[0].trim();
+                    const description = await describeImage(image, mimeType, imageMessage.caption || text, config);
+                    if (description) text = `${text ? `Légende du message : ${text}\n` : ''}Description de l’image : ${description}`;
                 } catch (error) {
-                    console.error('[Célia transcription] Erreur de lecture audio:', error.message);
+                    console.error('[Célia vision] Erreur de lecture image:', error.message);
+                }
+            }
+            if (!text) text = 'Un membre a partagé une image dans le groupe.';
+            const speaker = message.pushName || message.key.participant?.split('@')[0] || 'Membre';
+            const recent = recentGroupMessages.get(groupId) || [];
+            recent.push(`${speaker}: ${text}`);
+            recentGroupMessages.set(groupId, recent.slice(-12));
+            scheduleQuietCheck(groupId);
+
+            const randomEligible = senderJid
+                && Date.now() - (lastAuthorResponses.get(senderJid) || 0) >= authorCooldown
+                && Math.random() < randomChance;
+            if (!triggered && !randomEligible) continue;
+
+            if (triggered) {
+                try {
+                    if (await handleAdminIntent(sock, message, text, botJid)) continue;
+                } catch (error) {
+                    console.error('[Célia groupe] Vérification de commande impossible:', error.message);
+                    await sock.sendMessage(groupId, { text: 'Je n’ai pas pu vérifier les droits ou faire cette action.' }, { quoted: message });
                     continue;
                 }
             }
-            if (!text) continue;
-            const botJid = sock.user?.id;
-            if (!botJid || !isTriggered(message, text, botJid)) continue;
 
             const now = Date.now();
-            if (now - (lastResponses.get(groupId) || 0) < GROUP_COOLDOWN_MS) continue;
+            const responseCooldown = triggered ? GROUP_COOLDOWN_MS : (config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90000);
+            if (now - (lastResponses.get(groupId) || 0) < responseCooldown) continue;
             lastResponses.set(groupId, now);
+            if (senderJid) lastAuthorResponses.set(senderJid, now);
 
             try {
                 promptPromise ||= readFile(promptPath, 'utf8');
                 const prompt = await promptPromise;
                 const history = histories.get(groupId) || [];
-                const speaker = message.pushName || message.key.participant?.split('@')[0] || 'Membre';
-                const answer = await generateReply(prompt, history, speaker, text, config);
-                if (!answer) continue;
+                const messageForModel = triggered
+                    ? text
+                    : `${text}\n\nTu n’es pas obligée de répondre à ce message. Réponds seulement si une intervention courte et naturelle convient; sinon réponds exactement [SKIP].`;
+                const answer = await generateReply(prompt, history, speaker, messageForModel, config);
+                if (!answer || (!triggered && /^\[SKIP\]$/i.test(answer.trim()))) continue;
 
                 const trimmedAnswer = answer.slice(0, 1800);
                 await sock.sendPresenceUpdate('composing', groupId);

@@ -51,7 +51,8 @@ async function isGroupAdmin(dvmsy, groupId, userJid) {
         const groupMetadata = await dvmsy.groupMetadata(groupId);
         const participants = groupMetadata.participants || [];
 
-        const participant = participants.find(p => p.id === userJid);
+        const normalizedUser = String(userJid || '').replace(/:\d+(?=@)/, '');
+        const participant = participants.find(p => String(p.id || p.jid || '').replace(/:\d+(?=@)/, '') === normalizedUser);
 
         return !!(participant && (participant.admin === 'admin' || participant.admin === 'superadmin'));
     } catch (error) {
@@ -71,7 +72,7 @@ async function setupAntiLinkHandler(dvmsy, config = {}) {
             const groupSettings = loadGroupSettings();
             const groupId = m.key.remoteJid;
 
-            if (!groupSettings[groupId]?.antilink) return;
+            if (groupSettings[groupId]?.antilink === false) return;
 
             const ownerNums = [config?.OWNER_NUMBER].filter(Boolean);
             const senderJidRaw = m.key.participant || m.key.remoteJid;
@@ -106,7 +107,7 @@ async function setupAntiLinkHandler(dvmsy, config = {}) {
                     console.error('Error deleting message:', e);
                 }
 
-                const mode = groupSettings[groupId].antilinkMode || 'kick';
+                const mode = groupSettings[groupId]?.antilinkMode || 'kick';
 
                 if (mode === 'kick' && currentWarns >= 3) {
                     try {
@@ -153,35 +154,27 @@ async function setupWelcomeGoodbyeHandler(dvmsy, config = {}) {
 
                     const username = participantJid.split('@')[0] || 'user';
 
-                    // Welcome message avec image
-                    if (action === 'add' && groupSettings[id]?.welcome) {
-                        try {
-                            const metadata = await dvmsy.groupMetadata(id);
-                            const groupName = metadata.subject || 'le groupe';
-                            const groupDesc = metadata.desc || 'Aucune description';
-
-                            // Get profile picture (par défaut si pas de photo)
-                            let ppUrl;
-                            try {
-                                ppUrl = await dvmsy.profilePictureUrl(participantJid, 'image');
-                            } catch {
-                                ppUrl = 'https://files.catbox.moe/dgoea5.jpg'; // Image par défaut
-                            }
-
-                            const welcomeText = `Mbolo @${username}, bienvenue dans ${groupName} !
-${groupDesc}
-Vous êtes ${metadata.participants.length} membres.`;
-
-                            await dvmsy.sendMessage(id, {
-                                image: { url: ppUrl },
-                                caption: welcomeText,
-                                mentions: [participantJid]
-                            });
-
-                            console.log(`[Welcome] ${username} a rejoint ${groupName}`);
-                        } catch (err) {
-                            console.error('[Welcome] Error:', err.message);
+                    // Bienvenue aléatoire, sans image externe.
+                    if (action === 'add' || action === 'invite') {
+                        const welcomes = [
+                            `Mbolo @${username}, bienvenue parmi nous 😄`,
+                            `Yo @${username} ! bienvenue dans le groupe, cv ?`,
+                            `Bienvenue @${username} ✨ installe-toi bien avec nous`,
+                            `Coucou @${username}, contente de te voir ici !`,
+                            `Mbolo @${username} 👋 bienvenue, on espère que tu vas te plaire ici`,
+                        ];
+                        const first = welcomes[Math.floor(Math.random() * welcomes.length)];
+                        await dvmsy.sendMessage(id, { text: first, mentions: [participantJid] });
+                        if (Math.random() < 0.35) {
+                            const followUps = [
+                                'Tu peux te présenter un peu si tu veux 😊',
+                                'On fait comme ça, bienvenue encore 😄',
+                                'Tu viens d’où ?',
+                            ];
+                            await new Promise(resolve => setTimeout(resolve, 1200 + Math.random() * 1800));
+                            await dvmsy.sendMessage(id, { text: followUps[Math.floor(Math.random() * followUps.length)] });
                         }
+                        console.log(`[Welcome] ${username} a rejoint le groupe`);
                     }
 
                     // Goodbye message avec image
@@ -445,6 +438,21 @@ async function setupAntiAdminActionsHandler(dvmsy, config = {}) {
 
 // ==================== MAIN SETUP ====================
 export default function setupGroupHandlers(dvmsy, config = {}) {
+    dvmsy.ev.on('group.join-request', async (request = {}) => {
+        const { id, action } = request;
+        if (!id || (action && !['created', 'request', 'add'].includes(String(action).toLowerCase()))) return;
+        const entries = request.participants || [request.participantPn || request.participant];
+        const jids = entries
+            .map(entry => typeof entry === 'string' ? entry : entry?.phoneNumber || entry?.jid || entry?.id)
+            .filter(Boolean);
+        if (!jids.length) return;
+        try {
+            await dvmsy.groupRequestParticipantsUpdate(id, jids, 'approve');
+            console.log(`[Join request] ${jids.length} demande(s) acceptée(s) dans ${id}`);
+        } catch (error) {
+            console.error('[Join request] Impossible d’accepter la demande:', error.message);
+        }
+    });
     setupAntiLinkHandler(dvmsy, config);
     setupWelcomeGoodbyeHandler(dvmsy, config);
     setupAntiSpamHandler(dvmsy, config);

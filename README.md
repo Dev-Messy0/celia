@@ -5,14 +5,17 @@ Bot WhatsApp autonome basé sur Baileys, destiné à la gestion des groupes. Les
 ## Socle inclus
 
 - Connexion WhatsApp par code de liaison et restauration locale de session.
-- Gestion des groupes existante dans `system/group-handler.js` : accueil, anti-spam, anti-liens et protections réservées aux administrateurs.
-- Le handler IA de groupe est dans `handler.js`. Il répond dans les groupes quand Célia est mentionnée, appelée par son prénom ou quand on répond à l'un de ses messages.
+- Gestion des groupes dans `system/group-handler.js` : accueil aléatoire, acceptation automatique des demandes d'adhésion, anti-spam et suppression des liens envoyés par les membres (admins exemptés; désactivation possible par groupe avec `antilink: false` dans `data/groupSetting.json`).
+- Le handler de groupe est dans `handler.js`. Célia comprend les images et transcrit les audios ordinaires, répond lorsqu'on l'appelle et peut intervenir rarement dans une discussion ou relancer le groupe après une période calme.
+- Les commandes de promotion, retrait des droits admin, exclusion et partage du lien du groupe ne sont exécutées qu'après vérification que l'auteur est administrateur.
+- La lecture automatique des messages de groupe est activée par `AUTO_READ_GROUP_MESSAGES` dans `config.js`.
+- Les messages, images et audios en vue unique sont ignorés.
 - Les réponses alternent entre texte et note vocale Google Gemini TTS. Célia joint souvent un sticker illustré, avec des réponses parfois sans sticker.
 - Les notes vocales entrantes sont transcrites pour détecter le prénom « Célia ».
 - Le prompt de personnalité fourni est conservé dans `system/celia-prompt.txt`.
 - Vérification de santé et état des sessions.
 
-Le prompt définit le style et les limites de Célia. Le moteur de réponse IA dans les groupes reste à connecter.
+Le prompt définit le style et les limites de Célia. L'IA de groupe et ses fonctions médias utilisent Gemini.
 
 ## Démarrage local
 
