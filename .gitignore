@@ -3,3 +3,4 @@ accounts/
 data/*.json
 data/*.tmp
 *.log
+data/*.txt

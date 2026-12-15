@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#08090d">
+  <title>Célia — Connexion WhatsApp</title>
+  <style>
+    :root{color-scheme:dark;--bg:#08090d;--panel:#101116;--line:#242630;--muted:#9598a5;--text:#f6f7fb;--blue:#5277ff;--blue2:#3158ee;--green:#48d597;--red:#ff707c}
+    *{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -20%,#18234a 0,transparent 40%),var(--bg);color:var(--text);font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;min-height:100vh}
+    .wrap{width:min(980px,calc(100% - 32px));margin:0 auto;padding:36px 0 64px}.top{display:flex;align-items:center;justify-content:space-between;margin-bottom:46px}.brand{display:flex;align-items:center;gap:12px;font-size:17px;font-weight:700;letter-spacing:-.02em}.mark{height:36px;width:36px;border-radius:12px;background:linear-gradient(145deg,#7890ff,#365cff);display:grid;place-items:center;box-shadow:0 8px 32px #385eff55;font-weight:800}.secure{font-size:12px;color:#b5bac8;border:1px solid var(--line);padding:7px 11px;border-radius:20px}.hero{text-align:center;margin:0 auto 30px;max-width:660px}.eyebrow{font-size:12px;color:#9fb0ff;letter-spacing:.14em;text-transform:uppercase;font-weight:700}.hero h1{font-size:clamp(30px,6vw,48px);letter-spacing:-.055em;line-height:1.08;margin:13px 0}.hero p{color:var(--muted);margin:0 auto;max-width:510px}.card{background:linear-gradient(150deg,#13151c,#0f1015);border:1px solid #272a35;border-radius:22px;box-shadow:0 24px 80px #0005;overflow:hidden}.auth{padding:22px 24px;border-bottom:1px solid var(--line);display:flex;gap:12px;align-items:end}.field{display:flex;flex-direction:column;gap:8px;flex:1}.field label{font-size:12px;color:#b7bac5;font-weight:650}.input{height:45px;border-radius:10px;border:1px solid #30333e;background:#090a0e;color:var(--text);padding:0 13px;outline:none;width:100%;font:inherit}.input:focus{border-color:#7189ff;box-shadow:0 0 0 3px #5277ff22}.btn{height:45px;border:1px solid #3c5eff;border-radius:10px;background:linear-gradient(180deg,#5779ff,#3c60ef);color:white;padding:0 17px;font:inherit;font-weight:700;cursor:pointer;white-space:nowrap}.btn:hover{filter:brightness(1.08)}.btn:disabled{opacity:.55;cursor:wait}.btn.ghost{background:#171920;border-color:#30333e;color:#e5e7ef}.auth-feedback{padding:0 24px 14px;color:var(--muted);font-size:12px}.modes{display:flex;gap:6px;padding:20px 24px 0}.tab{padding:10px 14px;color:#a8abba;border:1px solid transparent;background:transparent;border-radius:9px;cursor:pointer;font:inherit;font-weight:650}.tab.active{background:#202433;color:white;border-color:#34394a}.content{padding:22px 24px 26px;min-height:295px}.mode{display:none}.mode.active{display:block}.instructions{color:var(--muted);margin:0 0 20px;font-size:14px}.actions{display:flex;gap:10px;align-items:center}.result{margin-top:18px;border:1px solid var(--line);border-radius:13px;background:#0b0c11;padding:16px;display:none}.result.show{display:block}.pair-code{font-size:26px;letter-spacing:.17em;font-weight:800;color:white;text-align:center;padding:15px}.qr-layout{display:flex;align-items:center;justify-content:center;gap:28px;flex-wrap:wrap}.qr-box{background:white;padding:10px;border-radius:14px;width:224px;height:224px;display:grid;place-items:center}.qr-box img{width:100%;height:100%;object-fit:contain}.steps{max-width:310px;color:#b0b3c1;font-size:14px}.steps b{color:#f5f6fa}.status{display:flex;align-items:center;gap:10px;padding:15px 17px;margin-top:18px;border:1px solid var(--line);border-radius:12px;background:#0b0c11;color:#b0b3c1}.dot{width:8px;height:8px;border-radius:50%;background:#888}.dot.ok{background:var(--green);box-shadow:0 0 12px #48d59766}.dot.error{background:var(--red)}.status strong{color:#f3f4f7}.status-text{flex:1}.small{font-size:12px;color:var(--muted)}.foot{margin-top:16px;text-align:center;color:#777b88;font-size:12px}.error{color:#ff9aa2}.success{color:#76e8b6}.hide{display:none!important}
+    @media(max-width:650px){.wrap{padding-top:22px}.top{margin-bottom:34px}.auth{align-items:stretch;flex-direction:column;padding:18px}.auth .btn{width:100%}.modes{padding-left:18px;padding-right:18px}.content{padding:20px 18px}.actions{align-items:stretch;flex-direction:column}.actions .btn{width:100%}.qr-layout{gap:18px}.qr-box{width:210px;height:210px}}
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="top"><div class="brand"><span class="mark">C</span><span>Célia <span style="color:#888d9b;font-weight:500">/ Admin</span></span></div><span class="secure">Connexion chiffrée par jeton</span></header>
+    <section class="hero"><div class="eyebrow">WhatsApp · Connexion de session</div><h1>Connecter Célia</h1><p>Associe le compte WhatsApp de Célia avec un code de liaison ou en scannant un QR code.</p></section>
+    <section class="card">
+      <div class="auth"><div class="field"><label for="token">Jeton administrateur</label><input class="input" id="token" type="password" autocomplete="current-password" placeholder="Colle le jeton affiché par le serveur"></div><button class="btn ghost" id="authBtn">Déverrouiller</button></div><div id="authStatus" class="auth-feedback">Le jeton apparaît une fois dans les logs au premier démarrage du serveur.</div>
+      <div id="connectUi" class="hide">
+        <div class="field" style="padding:20px 24px 0"><label for="number">Numéro WhatsApp international</label><input class="input" id="number" type="tel" inputmode="numeric" placeholder="Ex. 241XXXXXXXX" autocomplete="tel"></div>
+        <div class="modes"><button class="tab active" data-mode="pair">Code de liaison</button><button class="tab" data-mode="qr">QR code</button></div>
+        <div class="content">
+          <div class="mode active" id="pairMode"><p class="instructions">Choisis le code de liaison, puis saisis-le dans WhatsApp → <b>Appareils connectés</b> → <b>Associer un appareil</b> → <b>Associer avec un numéro</b>.</p><div class="actions"><button class="btn connect" data-kind="pair">Générer le code de liaison</button></div><div class="result" id="pairResult"><div class="pair-code" id="pairCode"></div><div class="small" style="text-align:center">Le code expire rapidement. Saisis-le dans WhatsApp.</div></div></div>
+          <div class="mode" id="qrMode"><p class="instructions">Ouvre WhatsApp sur le compte indiqué et va dans <b>Appareils connectés</b> → <b>Associer un appareil</b>, puis scanne le QR ci-dessous.</p><div class="actions"><button class="btn connect" data-kind="qr">Afficher le QR code</button></div><div class="result" id="qrResult"><div class="qr-layout"><div class="qr-box"><img id="qrImage" alt="QR de connexion WhatsApp"></div><div class="steps">Dans WhatsApp, ouvre <b>Appareils connectés</b>, appuie sur <b>Associer un appareil</b> et scanne ce code. Il s’actualise automatiquement si nécessaire.</div></div></div></div>
+          <div class="status"><span class="dot" id="statusDot"></span><span class="status-text" id="statusText">Déverrouille l’administration pour commencer.</span><span class="small" id="activeCount"></span></div>
+        </div>
+      </div>
+    </section>
+    <div class="foot">Le jeton administrateur est enregistré uniquement dans cet onglet. Garde-le privé.</div>
+  </main>
+<script>
+(() => {
+  const tokenInput = document.querySelector('#token');
+  const authBtn = document.querySelector('#authBtn');
+  const connectUi = document.querySelector('#connectUi');
+  const numberInput = document.querySelector('#number');
+  const statusDot = document.querySelector('#statusDot');
+  const statusText = document.querySelector('#statusText');
+  const activeCount = document.querySelector('#activeCount');
+  let token = sessionStorage.getItem('celiaAdminToken') || '';
+  let poller;
+  if (token) tokenInput.value = token;
+  const setStatus = (text, kind = '') => {
+    statusText.textContent = text;
+    statusDot.className = `dot ${kind}`;
+  };
+  async function api(path, options = {}) {
+    const response = await fetch(path, {
+      ...options,
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, ...(options.headers || {}) },
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || 'La requête a échoué.');
+    return result;
+  }
+  async function refreshStatus() {
+    try {
+      const result = await api('/api/admin/status');
+      activeCount.textContent = `${result.active || 0} session(s)`;
+      const connected = (result.connections || []).find(item => item.status === 'connected');
+      if (connected) {
+        setStatus(`WhatsApp connecté · +${connected.phoneNumber}`, 'ok');
+        document.querySelector('#qrResult').classList.remove('show');
+      } else {
+        const state = (result.connections || []).at(-1);
+        if (state?.status === 'scan_qr') setStatus(`En attente du scan · +${state.phoneNumber}`);
+        else if (state?.status === 'connecting') setStatus(`Connexion en cours · +${state.phoneNumber}`);
+        else setStatus('Aucune session WhatsApp connectée.');
+      }
+    } catch (error) {
+      setStatus(error.message, 'error');
+    }
+  }
+  authBtn.addEventListener('click', async () => {
+    token = tokenInput.value.trim();
+    if (!token) return setStatus('Colle le jeton administrateur.', 'error');
+    sessionStorage.setItem('celiaAdminToken', token);
+    try {
+      await api('/api/admin/status');
+      connectUi.classList.remove('hide');
+      document.querySelector('#authStatus').textContent = 'Accès administrateur actif dans cet onglet.';
+      document.querySelector('#authStatus').className = 'auth-feedback success';
+      setStatus('Administration déverrouillée.');
+      await refreshStatus();
+      clearInterval(poller);
+      poller = setInterval(refreshStatus, 2500);
+    } catch (error) {
+      sessionStorage.removeItem('celiaAdminToken');
+      connectUi.classList.add('hide');
+      document.querySelector('#authStatus').textContent = error.message;
+      document.querySelector('#authStatus').className = 'auth-feedback error';
+    }
+  });
+  document.querySelectorAll('.tab').forEach(tab => tab.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(item => item.classList.toggle('active', item === tab));
+    document.querySelectorAll('.mode').forEach(item => item.classList.toggle('active', item.id === `${tab.dataset.mode}Mode`));
+  }));
+  document.querySelectorAll('.connect').forEach(button => button.addEventListener('click', async () => {
+    const number = numberInput.value.replace(/[\s()+-]/g, '');
+    if (!/^\d{8,15}$/.test(number)) return setStatus('Entre un numéro international valide, avec indicatif pays.', 'error');
+    button.disabled = true;
+    setStatus(button.dataset.kind === 'qr' ? 'Préparation du QR code…' : 'Génération du code de liaison…');
+    try {
+      const result = await api(`/api/admin/connect/${button.dataset.kind}`, { method: 'POST', body: JSON.stringify({ number }) });
+      if (button.dataset.kind === 'pair') {
+        document.querySelector('#pairCode').textContent = result.code || 'Déjà connecté';
+        document.querySelector('#pairResult').classList.add('show');
+      } else {
+        document.querySelector('#qrImage').src = result.qr;
+        document.querySelector('#qrResult').classList.add('show');
+      }
+      setStatus(result.message || (button.dataset.kind === 'qr' ? 'Scanne le QR depuis WhatsApp.' : 'Saisis le code dans WhatsApp.'));
+      refreshStatus();
+    } catch (error) {
+      setStatus(error.message, 'error');
+    } finally {
+      setTimeout(() => { button.disabled = false; }, 8000);
+    }
+  }));
+  if (token) authBtn.click();
+})();
+</script>
+</body>
+</html>

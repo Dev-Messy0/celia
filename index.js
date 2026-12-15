@@ -13,8 +13,10 @@ import pino from "pino";
 import { Boom } from "@hapi/boom";
 import express from "express";
 import fs from "fs";
+import crypto from "crypto";
 import path from "path";
 import { fileURLToPath } from 'url';
+import QRCode from 'qrcode';
 import setupGroupHandlers from './system/group-handler.js';
 import setupCeliaAIHandler from './handler.js';
 import config from './config.js';
@@ -25,6 +27,9 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const port = config.PORT;
 const sessionsDir = path.join(__dirname, 'accounts');
+const dataDir = path.join(__dirname, 'data');
+const adminDir = path.join(__dirname, 'public');
+const adminTokenPath = path.join(dataDir, 'admin-token.txt');
 
 app.use(express.json({ limit: '10mb' }));
 
@@ -33,10 +38,55 @@ if (!global.celiaSessions) {
 }
 
 if (!fs.existsSync(sessionsDir)) fs.mkdirSync(sessionsDir, { recursive: true });
-if (!fs.existsSync(path.join(__dirname, 'data'))) fs.mkdirSync(path.join(__dirname, 'data'), { recursive: true });
+if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+if (!fs.existsSync(adminDir)) fs.mkdirSync(adminDir, { recursive: true });
+
+let adminToken = String(config.ADMIN_TOKEN || '').trim();
+if (!adminToken) {
+    if (fs.existsSync(adminTokenPath)) {
+        adminToken = fs.readFileSync(adminTokenPath, 'utf8').trim();
+    } else {
+        adminToken = crypto.randomBytes(32).toString('hex');
+        fs.writeFileSync(adminTokenPath, adminToken, { mode: 0o600 });
+        console.log(`[Admin] Jeton initial (à garder privé) : ${adminToken}`);
+    }
+}
+
+app.use(express.static(adminDir, { index: 'index.html' }));
+
+function requireAdmin(req, res, next) {
+    const supplied = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '');
+    const expectedBuffer = Buffer.from(adminToken);
+    const suppliedBuffer = Buffer.from(supplied);
+    const authorized = suppliedBuffer.length === expectedBuffer.length
+        && crypto.timingSafeEqual(suppliedBuffer, expectedBuffer);
+    if (!authorized) return res.status(401).json({ success: false, error: 'Jeton administrateur invalide.' });
+    next();
+}
+
+app.use('/api/admin', requireAdmin);
+app.use(['/pair', '/sessions'], requireAdmin);
+const connectAttempts = new Map();
+function validatePhoneNumber(value) {
+    const number = String(value || '').replace(/[\s()+-]/g, '');
+    return /^\d{8,15}$/.test(number) ? number : null;
+}
+
+function allowConnectionAttempt(req, res) {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const last = connectAttempts.get(ip) || 0;
+    if (Date.now() - last < 8000) {
+        res.status(429).json({ success: false, error: 'Attends quelques secondes avant de réessayer.' });
+        return false;
+    }
+    connectAttempts.set(ip, Date.now());
+    return true;
+}
 
 // Connexions WhatsApp actives
 global.celiaSockets = {};
+global.celiaConnectionStates = {};
+global.celiaQrCodes = {};
 global.msgStore = {};
 
 const store = {
@@ -82,7 +132,7 @@ async function loadActiveSessions() {
                     const sessionPath = path.join(sessionsDir, `session_${num}`);
                     if (fs.existsSync(sessionPath)) {
                         console.log(`🔄 Démarrage: ${num}`);
-                        startCeliaBot(num);
+                        await startCeliaBot(num);
                         await delay(3000);
                     }
                 }
@@ -105,11 +155,7 @@ async function restoreSessions() {
                 const phoneNumber = folder.replace('session_', '');
                 const credsPath = path.join(sessionsDir, folder, 'creds.json');
                 if (fs.existsSync(credsPath)) {
-                    if (global.celiaSessions?.has(phoneNumber)) {
-                        validSessions.push(phoneNumber);
-                    } else {
-                        sessionsToDelete.push(folder);
-                    }
+                    validSessions.push(phoneNumber);
                 } else {
                     sessionsToDelete.push(folder);
                 }
@@ -171,12 +217,34 @@ async function startCeliaBot(phoneNumber, isPairing = false) {
 
     celia.public = false;
     global.celiaSockets[sessionName] = celia;
+    global.celiaConnectionStates[sessionName] = {
+        phoneNumber: phoneNumber.replace(/\D/g, ''),
+        status: 'connecting',
+        updatedAt: Date.now(),
+    };
     store.bind(celia.ev);
 
     celia.ev.on("connection.update", async (update) => {
+        if (global.celiaSockets[sessionName] !== celia) return;
         const { connection, lastDisconnect } = update;
 
+        if (update.qr) {
+            global.celiaQrCodes[sessionName] = update.qr;
+            global.celiaConnectionStates[sessionName] = {
+                phoneNumber: phoneNumber.replace(/\D/g, ''), status: 'scan_qr', updatedAt: Date.now(),
+            };
+        }
+        if (connection === 'connecting') {
+            global.celiaConnectionStates[sessionName] = {
+                phoneNumber: phoneNumber.replace(/\D/g, ''), status: 'connecting', updatedAt: Date.now(),
+            };
+        }
+
         if (connection === "close") {
+            global.celiaConnectionStates[sessionName] = {
+                phoneNumber: phoneNumber.replace(/\D/g, ''), status: 'disconnected', updatedAt: Date.now(),
+            };
+            delete global.celiaQrCodes[sessionName];
             let reason = new Boom(lastDisconnect?.error)?.output.statusCode;
             if (global.celiaSessions?.has(phoneNumber)) {
                 global.celiaSessions.delete(phoneNumber);
@@ -190,6 +258,10 @@ async function startCeliaBot(phoneNumber, isPairing = false) {
             }
 
         } else if (connection === "open") {
+            delete global.celiaQrCodes[sessionName];
+            global.celiaConnectionStates[sessionName] = {
+                phoneNumber: phoneNumber.replace(/\D/g, ''), status: 'connected', updatedAt: Date.now(),
+            };
             console.log(`✅ [${phoneNumber}] Session Connectée !`);
             if (global.celiaSessions) {
                 global.celiaSessions.set(phoneNumber, true);
@@ -209,9 +281,80 @@ async function startCeliaBot(phoneNumber, isPairing = false) {
 
 // ==================== PAIRING / HEALTH ====================
 
+function waitForQr(sessionName, celia, timeoutMs = 30000) {
+    const cachedQr = global.celiaQrCodes[sessionName];
+    if (cachedQr) return Promise.resolve(cachedQr);
+    return new Promise((resolve, reject) => {
+        const cleanup = () => {
+            clearTimeout(timer);
+            celia.ev.removeListener('connection.update', onUpdate);
+        };
+        const onUpdate = update => {
+            if (update.qr) {
+                cleanup();
+                resolve(update.qr);
+            } else if (update.connection === 'open') {
+                cleanup();
+                reject(new Error('Cette session est déjà connectée.'));
+            } else if (update.connection === 'close') {
+                cleanup();
+                reject(new Error('La connexion WhatsApp a été interrompue.'));
+            }
+        };
+        const timer = setTimeout(() => {
+            cleanup();
+            reject(new Error('Le QR n’est pas arrivé à temps. Réessaie.'));
+        }, timeoutMs);
+        celia.ev.on('connection.update', onUpdate);
+    });
+}
+
+app.get('/api/admin/status', (req, res) => {
+    const connections = Object.values(global.celiaConnectionStates || {});
+    res.json({
+        success: true,
+        connections,
+        active: global.celiaSessions?.size || 0,
+    });
+});
+
+app.post('/api/admin/connect/pair', async (req, res) => {
+    if (!allowConnectionAttempt(req, res)) return;
+    const number = validatePhoneNumber(req.body?.number);
+    if (!number) return res.status(400).json({ success: false, error: 'Entre un numéro international valide, chiffres seulement.' });
+    try {
+        const celia = await startCeliaBot(number, true);
+        await delay(8000);
+        if (celia.user) return res.json({ success: true, connected: true, message: 'WhatsApp est déjà connecté.' });
+        const code = await celia.requestPairingCode(number);
+        res.json({ success: true, code });
+    } catch (error) {
+        console.error('[Admin pairing] Erreur:', error.message);
+        res.status(500).json({ success: false, error: 'Impossible de générer le code de liaison. Réessaie.' });
+    }
+});
+
+app.post('/api/admin/connect/qr', async (req, res) => {
+    if (!allowConnectionAttempt(req, res)) return;
+    const number = validatePhoneNumber(req.body?.number);
+    if (!number) return res.status(400).json({ success: false, error: 'Entre le numéro du compte WhatsApp à connecter.' });
+    const sessionName = `session_${number}`;
+    try {
+        let celia = global.celiaSockets[sessionName];
+        if (!celia) celia = await startCeliaBot(number, false);
+        if (celia.user) return res.status(409).json({ success: false, error: 'Ce compte est déjà connecté.' });
+        const qr = await waitForQr(sessionName, celia);
+        const image = await QRCode.toDataURL(qr, { width: 300, margin: 2, errorCorrectionLevel: 'M' });
+        res.json({ success: true, qr: image, message: 'Scanne ce QR depuis Appareils connectés dans WhatsApp.' });
+    } catch (error) {
+        console.error('[Admin QR] Erreur:', error.message);
+        res.status(504).json({ success: false, error: error.message || 'Impossible de générer le QR.' });
+    }
+});
+
 app.get("/pair", async (req, res) => {
-    const num = req.query.number;
-    if (!num) return res.json({ error: "Numéro requis" });
+    const num = validatePhoneNumber(req.query.number);
+    if (!num) return res.status(400).json({ error: "Numéro international requis" });
     try {
         const celia = await startCeliaBot(num, true);
         await delay(8000);
