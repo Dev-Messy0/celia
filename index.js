@@ -17,6 +17,7 @@ import path from "path";
 import { fileURLToPath } from 'url';
 import setupGroupHandlers from './system/group-handler.js';
 import { initLanguage } from './Utils/langManager.js';
+import config from './config.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -196,7 +197,7 @@ async function startCeliaBot(phoneNumber, isPairing = false) {
             }
 
 
-            setupGroupHandlers(celia);
+            setupGroupHandlers(celia, config);
 
         }
     });
