@@ -14,6 +14,7 @@ const lastResponses = new Map();
 const lastAuthorResponses = new Map();
 const groupIdleTimers = new Map();
 const recentGroupMessages = new Map();
+const lastStatusComments = new Map();
 const seenMessages = new Set();
 const replyQueues = new Map();
 const lastGroupReactions = new Map();
@@ -29,7 +30,9 @@ const diagnostics = global.celiaDiagnostics ||= {
 };
 const ownMessagesPath = fileURLToPath(new URL('./data/celia-own-messages.txt', import.meta.url));
 let ownMessagesLoaded;
-const MAX_HISTORY = 16;
+// Keep twenty complete user/assistant exchanges so callbacks and older turns
+// stay available without sending an unbounded transcript to the model.
+const MAX_HISTORY = 40;
 const MEMORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const MEMORY_MAX_CHARS = 1200;
 let geminiKeyCursor = 0;
@@ -477,7 +480,7 @@ function findRegisteredContact(registrations, ids) {
 }
 
 function isRegistrationMessage(text) {
-    return /^(?:s['’]inscrire|inscrire|register|je m['’]inscris)$/i.test(text.trim());
+    return /^(?:enregistr[eé](?:\s+(?:mon|ton|le|ce)\s+num[eé]ro)?|c['’]est\s+(?:fait|bon)|j['’]ai\s+(?:enregistr[eé]|sauvegard[eé])(?:\s+(?:mon|ton|le)\s+num[eé]ro)?|num[eé]ro\s+enregistr[eé])(?:\s*[.!])?$/i.test(text.trim());
 }
 
 function isUnregistrationMessage(text) {
@@ -518,7 +521,7 @@ async function generateReply(prompt, history, speaker, messageText, config) {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({
-                    systemInstruction: { parts: [{ text: `${prompt}\n\nMÉMOIRE ET COHÉRENCE\nUtilise l’historique comme le fil réel de la conversation. Repère clairement qui a écrit chaque message. Réponds d’abord au dernier message reçu, sans inventer de propos ni d’événements. Garde en tête ce que tu as déjà dit, évite de te contredire et ne répète pas une réponse déjà donnée. Si le contexte ne permet pas de comprendre une référence, demande brièvement une précision.` }] },
+                    systemInstruction: { parts: [{ text: `${prompt}\n\nCONTINUITÉ DE CONVERSATION — PRIORITÉ\nL’historique ci-dessous est le fil de la conversation, dans l’ordre. Les messages de l’utilisateur et tes réponses précédentes sont distincts : ne confonds jamais qui a dit quoi. Avant d’écrire, identifie mentalement le sujet en cours, la dernière question posée, ce que la personne attend et les éléments déjà établis. Réponds précisément au dernier message en tenant compte de ce contexte, même s’il est très court (« oui », « pourquoi ? », « et après ? »). Reste sur le sujet déjà engagé tant que la personne ne l’a pas changé ou terminé. Ne lance pas un nouveau sujet, ne réponds pas à côté, ne répète pas une réponse déjà donnée et ne prétends pas qu’une étape est faite si elle ne l’est pas. Si la personne reprend un sujet après une pause, repars des derniers échanges pertinents au lieu de recommencer la conversation. Ne contredis pas les informations établies; si tu as fait une erreur, corrige-la simplement. Si une référence reste vraiment ambiguë malgré l’historique, pose une seule question courte plutôt que d’inventer.` }] },
                     contents: [
                         ...history,
                         { role: 'user', parts: [{ text: `${speaker}: ${messageText}` }] },
@@ -742,18 +745,29 @@ export default function setupCeliaAIHandler(celia, config) {
     diagnostics.handlerAttached += 1;
     diagnostics.lastStage = 'handler_attached';
     let promptPromise;
+    const statusContacts = new Set();
+    let saveContactsPending = Promise.resolve();
+    let statusContactsLoaded = Promise.resolve();
+    const persistStatusContacts = () => {
+        saveContactsPending = saveContactsPending
+            .then(() => writeJsonFile(statusContactsPath, [...statusContacts]))
+            .catch(error => console.error('[Célia statut] Sauvegarde des contacts impossible:', error.message));
+        return saveContactsPending;
+    };
+    const rememberStatusContact = async jid => {
+        await statusContactsLoaded;
+        addStatusContact(statusContacts, { id: jid });
+        return persistStatusContacts();
+    };
     if (!statusTimers.has(celia)) {
-        const statusContacts = new Set();
-        let saveContactsPending = Promise.resolve();
         for (const contact of celia.contactStore?.values?.() || []) addStatusContact(statusContacts, contact);
-        readJsonFile(statusContactsPath, []).then(stored => {
+        statusContactsLoaded = readJsonFile(statusContactsPath, []).then(stored => {
             for (const jid of Array.isArray(stored) ? stored : []) addStatusContact(statusContacts, { id: jid });
         }).catch(error => console.error('[Célia statut] Chargement des contacts impossible:', error.message));
-        const rememberContacts = contacts => {
+        const rememberContacts = async contacts => {
+            await statusContactsLoaded;
             for (const contact of Array.isArray(contacts) ? contacts : [contacts]) addStatusContact(statusContacts, contact);
-            saveContactsPending = saveContactsPending
-                .then(() => writeJsonFile(statusContactsPath, [...statusContacts]))
-                .catch(error => console.error('[Célia statut] Sauvegarde des contacts impossible:', error.message));
+            await persistStatusContacts();
         };
         celia.ev.on('contacts.upsert', rememberContacts);
         celia.ev.on('contacts.update', rememberContacts);
@@ -857,6 +871,87 @@ export default function setupCeliaAIHandler(celia, config) {
             diagnostics.lastStage = 'inbound_message';
 
             const isGroup = chatId.endsWith('@g.us');
+            if (chatId === 'status@broadcast') {
+                const statusOwnerIds = [message.key.participantAlt, message.key.participant, message.key.remoteJidAlt]
+                    .filter(value => typeof value === 'string' && value)
+                    .map(normalizeJid);
+                for (const jid of [...statusOwnerIds]) {
+                    if (!jid.endsWith('@lid')) continue;
+                    try {
+                        const phoneJid = await celia.signalRepository?.lidMapping?.getPNForLID(jid);
+                        if (phoneJid) statusOwnerIds.push(normalizeJid(phoneJid));
+                    } catch (error) {
+                        console.warn('[Célia statut] Résolution du contact impossible:', error.message);
+                    }
+                }
+                const registrations = await getRegistrations();
+                const statusOwner = findRegisteredContact(registrations, statusOwnerIds);
+                if (!statusOwner?.statusOptIn) continue;
+                if (config.AUTO_READ_MESSAGES !== false && typeof celia.readMessages === 'function') {
+                    diagnostics.readAttempts += 1;
+                    celia.readMessages([message.key]).then(() => {
+                        diagnostics.readSuccess += 1;
+                    }).catch(error => {
+                        diagnostics.readErrors += 1;
+                        diagnostics.lastErrorAt = new Date().toISOString();
+                        diagnostics.lastErrorName = error?.name || 'Error';
+                        console.error('[Célia statut] Lecture impossible:', error.message);
+                    });
+                }
+                const statusOwnerJid = statusOwnerIds.find(jid => jid.endsWith('@s.whatsapp.net'))
+                    || (statusOwner.phone ? `${statusOwner.phone}@s.whatsapp.net` : statusOwner.jid);
+                if (!statusOwnerJid || !statusOwnerJid.endsWith('@s.whatsapp.net')) continue;
+                const lastCommentAt = lastStatusComments.get(statusOwner.jid) || 0;
+                const commentCooldown = config.STATUS_REPLY_COOLDOWN_MS ?? 6 * 60 * 60 * 1000;
+                if (Date.now() - lastCommentAt < commentCooldown
+                    || Math.random() >= (config.STATUS_REPLY_CHANCE ?? 0.10)) continue;
+
+                try {
+                    const statusContent = unwrapMessage(message.message);
+                    let statusText = statusContent.conversation
+                        || statusContent.extendedTextMessage?.text
+                        || statusContent.imageMessage?.caption
+                        || statusContent.videoMessage?.caption
+                        || '';
+                    if (statusContent.imageMessage && hasGeminiApiKey(config)) {
+                        const image = await downloadMediaMessage(message, 'buffer', {}, {
+                            logger: console,
+                            reuploadRequest: celia.updateMediaMessage,
+                        });
+                        const description = await describeImage(image,
+                            String(statusContent.imageMessage.mimetype || 'image/jpeg').split(';')[0].trim(), statusText, config);
+                        if (description) statusText = `${statusText ? `Légende : ${statusText}\n` : ''}${description}`;
+                    }
+                    if (statusContent.audioMessage && hasGeminiApiKey(config)) {
+                        const audio = await downloadMediaMessage(message, 'buffer', {}, {
+                            logger: console,
+                            reuploadRequest: celia.updateMediaMessage,
+                        });
+                        const transcript = await transcribeAudio(audio,
+                            String(statusContent.audioMessage.mimetype || 'audio/ogg').split(';')[0].trim(), config);
+                        if (transcript) statusText = `Audio : ${transcript}`;
+                    }
+                    if (!statusText) statusText = 'La personne a partagé un statut visuel.';
+                    promptPromise ||= readFile(promptPath, 'utf8');
+                    const prompt = await promptPromise;
+                    const historyKey = `dm:${statusOwner.jid}`;
+                    const history = await loadConversationHistory(historyKey);
+                    const answer = await generateReply(prompt, history, statusOwner.name || 'Cette personne',
+                        `Elle vient de publier ce statut : ${statusText.slice(0, 1000)}. Écris un commentaire court et précis qui réagit vraiment à ce statut. Si tu n’as rien de naturel à ajouter, réponds exactement [SKIP].`, config);
+                    if (!answer || /^\[SKIP\]$/i.test(answer.trim())) continue;
+                    const reply = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
+                    await celia.sendMessage(statusOwnerJid, { text: reply }, { quoted: message });
+                    lastStatusComments.set(statusOwner.jid, Date.now());
+                    await saveConversationHistory(historyKey, [
+                        ...history,
+                        { role: 'user', parts: [{ text: `${statusOwner.name || 'Cette personne'} : [statut] ${statusText.slice(0, 700)}` }] },
+                        { role: 'model', parts: [{ text: reply }] },
+                    ]);
+                } catch (error) {
+                    console.error('[Célia statut] Lecture ou commentaire impossible:', error.message);
+                }
+                continue;
+            }
             if (config.AUTO_READ_MESSAGES !== false
                 && (!isGroup || config.AUTO_READ_GROUP_MESSAGES !== false)
                 && typeof celia.readMessages === 'function') {
@@ -938,9 +1033,12 @@ export default function setupCeliaAIHandler(celia, config) {
                             name: String(message.pushName || 'Messy').trim().slice(0, 100),
                             phone: '24166230950',
                             registeredAt: new Date().toISOString(),
+                            statusOptIn: true,
+                            contactSaveRequestedAt: new Date().toISOString(),
                         };
                         registrations.set(registeredContact.jid, registeredContact);
                         await saveRegistrations(registrations);
+                        await rememberStatusContact('24166230950@s.whatsapp.net');
                         registrationsPromise = Promise.resolve(registrations);
                     }
                     if (isRegistrationMessage(text)) {
@@ -953,10 +1051,13 @@ export default function setupCeliaAIHandler(celia, config) {
                         contact.aliases = [...new Set([...contact.aliases, ...senderIds])];
                         if (!contact.name && message.pushName) contact.name = String(message.pushName).trim().slice(0, 100);
                         contact.phone = senderIds.find(jid => jid.endsWith('@s.whatsapp.net'))?.split('@')[0] || contact.phone || '';
+                        contact.statusOptIn = true;
+                        contact.contactSaveRequestedAt ||= new Date().toISOString();
                         registrations.set(contact.jid, contact);
                         await saveRegistrations(registrations);
+                        if (contact.phone) await rememberStatusContact(`${contact.phone}@s.whatsapp.net`);
                         registrationsPromise = Promise.resolve(registrations);
-                        await celia.sendMessage(chatId, { text: `C’est noté${contact.name ? `, ${contact.name}` : ''} ! Tu es inscrit·e et je peux maintenant te répondre ici.` }, { quoted: message });
+                        await celia.sendMessage(chatId, { text: `Merci${contact.name ? `, ${contact.name}` : ''}. J’ai gardé ton numéro. Si tes réglages WhatsApp me donnent accès à tes statuts, je pourrai les voir.` }, { quoted: message });
                         continue;
                     }
                     if (isUnregistrationMessage(text)) {
@@ -975,14 +1076,32 @@ export default function setupCeliaAIHandler(celia, config) {
                         continue;
                     }
                     if (!registeredContact) {
-                        diagnostics.dmRegistrationRequired += 1;
-                        diagnostics.lastStage = 'dm_registration_required';
-                        const lastNotice = lastAuthorResponses.get(`registration:${senderJid}`) || 0;
-                        if (Date.now() - lastNotice > 60 * 60 * 1000) {
-                            lastAuthorResponses.set(`registration:${senderJid}`, Date.now());
-                            await celia.sendMessage(chatId, { text: 'Pour discuter avec moi en privé, envoie simplement « s’inscrire ». Pour arrêter, envoie « stop ».' }, { quoted: message });
-                        }
-                        continue;
+                        registeredContact = {
+                            jid: senderJid,
+                            aliases: senderIds,
+                            name: String(message.pushName || '').trim().slice(0, 100),
+                            phone: senderIds.find(jid => jid.endsWith('@s.whatsapp.net'))?.split('@')[0] || '',
+                            registeredAt: new Date().toISOString(),
+                            statusOptIn: false,
+                            contactSaveRequestedAt: new Date().toISOString(),
+                        };
+                        registrations.set(registeredContact.jid, registeredContact);
+                        await saveRegistrations(registrations);
+                        registrationsPromise = Promise.resolve(registrations);
+                        diagnostics.lastStage = 'dm_contact_saved_locally';
+                        const ownNumber = String(celia.user?.id || '').split('@')[0].split(':')[0];
+                        await celia.sendMessage(chatId, {
+                            text: `J’ai gardé ton numéro. Enregistre aussi le mien${ownNumber ? ` (+${ownNumber})` : ''} dans tes contacts et réponds « c’est fait » si tu veux que je puisse voir tes statuts lorsqu’ils me sont accessibles.`,
+                        }, { quoted: message });
+                    }
+                    if (!registeredContact.contactSaveRequestedAt && !registeredContact.statusOptIn) {
+                        registeredContact.contactSaveRequestedAt = new Date().toISOString();
+                        registrations.set(registeredContact.jid, registeredContact);
+                        await saveRegistrations(registrations);
+                        const ownNumber = String(celia.user?.id || '').split('@')[0].split(':')[0];
+                        await celia.sendMessage(chatId, {
+                            text: `Enregistre mon numéro${ownNumber ? ` (+${ownNumber})` : ''} dans tes contacts et réponds « c’est fait » si tu veux que je puisse voir tes statuts lorsqu’ils me sont accessibles.`,
+                        }, { quoted: message });
                     }
                     if (text && typeof celia.sendMessage === 'function') {
                         maybeReactToMessage(celia, chatId, message, text, senderJid, config);
@@ -1238,9 +1357,19 @@ export default function setupCeliaAIHandler(celia, config) {
                 const prompt = await promptPromise;
                 const history = await loadConversationHistory(groupId);
                 const ownReference = await ownMessageReference(message, text, history, celia);
+                // Keep messages that did not directly trigger Célia in context too.
+                // Without this, she sees only the messages she answered and loses
+                // the subject the group was discussing between her replies.
+                const recentContext = (recentGroupMessages.get(groupId) || [])
+                    .slice(0, -1)
+                    .slice(-10)
+                    .map(line => String(line).slice(0, 400));
+                const groupContext = recentContext.length
+                    ? `CONTEXTE RÉCENT DU GROUPE (ordre chronologique; ces messages ne te sont pas tous adressés) :\n${recentContext.join('\n')}\n\n`
+                    : '';
                 const messageForModel = triggered
-                    ? `${text}${ownReference}`
-                    : `${text}${ownReference}\n\nTu n’es pas obligée de répondre à ce message. Réponds seulement si une intervention courte et naturelle convient; sinon réponds exactement [SKIP].`;
+                    ? `${groupContext}MESSAGE ACTUEL ADRESSÉ À CÉLIA : ${text}${ownReference}`
+                    : `${groupContext}MESSAGE ACTUEL : ${text}${ownReference}\n\nTu n’es pas obligée de répondre à ce message. Réponds seulement si une intervention courte et naturelle convient; sinon réponds exactement [SKIP].`;
                 const wantsAudio = Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
                 await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', groupId);
                 const answer = await generateReply(prompt, history, speaker, messageForModel, config);
