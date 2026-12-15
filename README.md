@@ -6,7 +6,10 @@ Bot WhatsApp autonome basé sur Baileys, destiné à la gestion des groupes. Les
 
 - Connexion WhatsApp par code de liaison et restauration locale de session.
 - Gestion des groupes existante dans `system/group-handler.js` : accueil, anti-spam, anti-liens et protections réservées aux administrateurs.
+- Identité conversationnelle et règles de réponse de Célia dans `system/celia-prompt.js`.
 - Vérification de santé et état des sessions.
+
+Le prompt définit le style et les limites de Célia. Le moteur de réponse IA dans les groupes reste à connecter.
 
 ## Démarrage local
 
