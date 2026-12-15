@@ -102,7 +102,17 @@ const store = {
     loadMessage: async (jid, id) => {
         return store.messages[jid]?.[id] || null;
     },
-    bind: (ev) => {
+    bind: (ev, socket) => {
+        socket.contactStore = new Map();
+        const cacheContacts = contacts => {
+            for (const contact of Array.isArray(contacts) ? contacts : [contacts]) {
+                const id = String(contact?.id || contact?.jid || '').trim();
+                if (!id) continue;
+                socket.contactStore.set(id, { ...(socket.contactStore.get(id) || {}), ...contact, id });
+            }
+        };
+        ev.on('contacts.upsert', cacheContacts);
+        ev.on('contacts.update', cacheContacts);
         ev.on('messages.upsert', ({ messages }) => {
             for (const msg of messages) {
                 const jid = msg.key.remoteJid;
@@ -230,7 +240,7 @@ async function startCeliaBot(phoneNumber, isPairing = false) {
         status: 'connecting',
         updatedAt: Date.now(),
     };
-    store.bind(celia.ev);
+    store.bind(celia.ev, celia);
 
     celia.ev.on("connection.update", async (update) => {
         if (global.celiaSockets[sessionName] !== celia) return;

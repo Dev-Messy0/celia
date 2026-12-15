@@ -175,7 +175,119 @@ function getBotJids(celia) {
 }
 
 const registrationsPath = fileURLToPath(new URL('./data/registered-users.json', import.meta.url));
+const statusStatePath = fileURLToPath(new URL('./data/celia-status-published.json', import.meta.url));
+const statusContactsPath = fileURLToPath(new URL('./data/celia-status-contacts.json', import.meta.url));
 let registrationsPromise;
+
+function todayInTimeZone(timeZone) {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+    }).formatToParts(new Date());
+    const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+    return `${values.year}-${values.month}-${values.day}`;
+}
+
+async function readJsonFile(filePath, fallback) {
+    try {
+        return JSON.parse(await readFile(filePath, 'utf8'));
+    } catch (error) {
+        if (error.code !== 'ENOENT') console.error('[Célia] Lecture des données impossible:', error.message);
+        return fallback;
+    }
+}
+
+async function writeJsonFile(filePath, data) {
+    await mkdir(path.dirname(filePath), { recursive: true });
+    const temporaryPath = `${filePath}.tmp`;
+    await writeFile(temporaryPath, JSON.stringify(data, null, 2), { mode: 0o600 });
+    await rename(temporaryPath, filePath);
+}
+
+function addStatusContact(contacts, contact) {
+    for (const value of [contact?.id, contact?.jid, contact?.phoneNumber]) {
+        const jid = normalizeJid(value || '');
+        // Limit daily status delivery to WhatsApp phone contacts, never group members or LIDs.
+        if (jid.endsWith('@s.whatsapp.net')) contacts.add(jid);
+    }
+}
+
+function escapeXml(value) {
+    return String(value).replace(/[&<>"']/g, character => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;',
+    })[character]);
+}
+
+async function makeStatusCard(text) {
+    const safeText = escapeXml(limitReplyLength(text, 120));
+    const words = safeText.split(/\s+/);
+    const lines = [];
+    let line = '';
+    for (const word of words) {
+        if (`${line} ${word}`.trim().length > 24 && line) {
+            lines.push(line);
+            line = word;
+        } else line = `${line} ${word}`.trim();
+    }
+    if (line) lines.push(line);
+    const textLines = lines.slice(0, 5).map((part, index) =>
+        `<text x="540" y="${650 + index * 78}" text-anchor="middle" font-family="Arial,sans-serif" font-size="54" font-weight="600" fill="#fff">${part}</text>`
+    ).join('');
+    const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1920"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#161b2e"/><stop offset=".55" stop-color="#4f46a5"/><stop offset="1" stop-color="#bd618d"/></linearGradient></defs><rect width="100%" height="100%" fill="url(#g)"/><circle cx="540" cy="510" r="88" fill="#ffffff" fill-opacity=".13"/><text x="540" y="535" text-anchor="middle" font-family="Arial,sans-serif" font-size="84" font-weight="700" fill="#fff">C</text><text x="540" y="320" text-anchor="middle" font-family="Arial,sans-serif" font-size="34" letter-spacing="8" fill="#ffffff" fill-opacity=".78">CÉLIA</text>${textLines}</svg>`);
+    return sharp(svg).png().toBuffer();
+}
+
+async function publishDailyStatus(celia, config, contacts) {
+    if (config.DAILY_STATUS_ENABLED === false || !contacts.size) return;
+    const now = new Date();
+    const timeZone = config.DAILY_STATUS_TIME_ZONE || 'Africa/Libreville';
+    const day = todayInTimeZone(timeZone);
+    const hourParts = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', hourCycle: 'h23' }).formatToParts(now);
+    const hour = Number(hourParts.find(part => part.type === 'hour')?.value || 0);
+    if (hour < (config.DAILY_STATUS_HOUR ?? 10)) return;
+
+    const state = await readJsonFile(statusStatePath, {});
+    const accountId = normalizeJid(celia.user?.id || celia.user?.phoneNumber || 'unknown');
+    if (state[accountId] === day) return;
+
+    promptPromiseStatus ||= readFile(promptPath, 'utf8');
+    const prompt = await promptPromiseStatus;
+    const phrase = await generateReply(
+        prompt,
+        [],
+        'Célia',
+        'Écris une pensée ou une petite phrase chaleureuse pour mon statut WhatsApp du jour. Une phrase courte, naturelle, sans emoji sauf si cela convient vraiment. Réponds uniquement avec cette phrase.',
+        config,
+    );
+    if (!phrase) return;
+
+    const statusJidList = [...contacts].filter(jid => jid !== accountId);
+    if (!statusJidList.length) return;
+    // One status per local day; alternate between text and image-with-caption.
+    const dayNumber = Number(day.replaceAll('-', ''));
+    if (dayNumber % 2 === 0) {
+        await celia.sendMessage('status@broadcast', {
+            image: await makeStatusCard(phrase),
+            mimetype: 'image/png',
+            caption: phrase,
+        }, { statusJidList, broadcast: true });
+    } else {
+        await celia.sendMessage('status@broadcast', { text: phrase }, {
+            statusJidList,
+            broadcast: true,
+            backgroundColor: '#302a55',
+            font: 2,
+        });
+    }
+    state[accountId] = day;
+    await writeJsonFile(statusStatePath, state);
+    console.info(`[Célia statut] Story quotidienne publiée pour ${day}.`);
+}
+
+let promptPromiseStatus;
+const statusTimers = new WeakMap();
 
 async function getRegistrations() {
     registrationsPromise ||= readFile(registrationsPath, 'utf8')
@@ -324,6 +436,23 @@ function adminIntent(text) {
     return null;
 }
 
+function normalizeGroupName(value) {
+    return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .toLocaleLowerCase('fr').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+async function findNamedGroup(celia, text) {
+    if (!/\bgroupe\b/i.test(text) || typeof celia.groupFetchAllParticipating !== 'function') return null;
+    const search = normalizeGroupName(text);
+    const groups = await celia.groupFetchAllParticipating();
+    const matches = Object.entries(groups || {}).map(([id, group]) => ({
+        id: group.id || id,
+        subject: String(group.subject || '').trim(),
+    })).filter(group => group.subject && normalizeGroupName(group.subject).length >= 3
+        && search.includes(normalizeGroupName(group.subject)));
+    return matches.length === 1 ? matches[0] : null;
+}
+
 function requestedTargets(message, botJid) {
     const context = getContext(message);
     const sender = normalizeJid(message.key?.participant || '');
@@ -445,6 +574,30 @@ async function makeSticker() {
 
 export default function setupCeliaAIHandler(celia, config) {
     let promptPromise;
+    if (!statusTimers.has(celia)) {
+        const statusContacts = new Set();
+        let saveContactsPending = Promise.resolve();
+        for (const contact of celia.contactStore?.values?.() || []) addStatusContact(statusContacts, contact);
+        readJsonFile(statusContactsPath, []).then(stored => {
+            for (const jid of Array.isArray(stored) ? stored : []) addStatusContact(statusContacts, { id: jid });
+        }).catch(error => console.error('[Célia statut] Chargement des contacts impossible:', error.message));
+        const rememberContacts = contacts => {
+            for (const contact of Array.isArray(contacts) ? contacts : [contacts]) addStatusContact(statusContacts, contact);
+            saveContactsPending = saveContactsPending
+                .then(() => writeJsonFile(statusContactsPath, [...statusContacts]))
+                .catch(error => console.error('[Célia statut] Sauvegarde des contacts impossible:', error.message));
+        };
+        celia.ev.on('contacts.upsert', rememberContacts);
+        celia.ev.on('contacts.update', rememberContacts);
+        const statusTimer = setInterval(() => {
+            publishDailyStatus(celia, config, statusContacts)
+                .catch(error => console.error('[Célia statut] Publication impossible:', error.message));
+        }, 5 * 60 * 1000);
+        statusTimer.unref?.();
+        statusTimers.set(celia, statusTimer);
+        publishDailyStatus(celia, config, statusContacts)
+            .catch(error => console.error('[Célia statut] Publication impossible:', error.message));
+    }
     const scheduleQuietCheck = groupId => {
         clearTimeout(groupIdleTimers.get(groupId));
         const timer = setTimeout(async () => {
@@ -564,6 +717,7 @@ export default function setupCeliaAIHandler(celia, config) {
                     const dmContent = unwrapMessage(message.message);
                     const dmAudio = dmContent.audioMessage;
                     const dmImage = dmContent.imageMessage;
+                    const dmSticker = dmContent.stickerMessage;
                     if (!text && dmAudio && hasGeminiApiKey(config)) {
                         const fileLength = Number(dmAudio.fileLength || 0);
                         if (fileLength <= 15 * 1024 * 1024) {
@@ -578,16 +732,68 @@ export default function setupCeliaAIHandler(celia, config) {
                             }
                         }
                     }
-                    if (dmImage && hasGeminiApiKey(config)) {
+                    if ((dmImage || dmSticker) && hasGeminiApiKey(config)) {
                         try {
-                            const image = await downloadMediaMessage(message, 'buffer', {}, {
+                            let image = await downloadMediaMessage(message, 'buffer', {}, {
                                 logger: console,
                                 reuploadRequest: celia.updateMediaMessage,
                             });
-                            const description = await describeImage(image, String(dmImage.mimetype || 'image/jpeg').split(';')[0].trim(), dmImage.caption || text, config);
-                            if (description) text = `${text ? `Légende : ${text}\n` : ''}Description de l’image : ${description}`;
+                            let mimeType = String((dmSticker || dmImage).mimetype || (dmSticker ? 'image/webp' : 'image/jpeg')).split(';')[0].trim();
+                            if (dmSticker || mimeType === 'image/webp') {
+                                image = await sharp(image).png().toBuffer();
+                                mimeType = 'image/png';
+                            }
+                            const description = await describeImage(
+                                image,
+                                mimeType,
+                                `${dmSticker ? 'Autocollant reçu. ' : ''}${dmImage?.caption || text || ''}`,
+                                config,
+                            );
+                            if (description) text = `${text ? `Légende : ${text}\n` : ''}${dmSticker ? 'Description de l’autocollant' : 'Description de l’image'} : ${description}`;
                         } catch (error) {
-                            console.error('[Célia DM] Lecture image impossible:', error.message);
+                            console.error('[Célia DM] Lecture image ou autocollant impossible:', error.message);
+                        }
+                    }
+                    if ((dmImage || dmSticker)
+                        && Math.random() >= (config.DM_IMAGE_COMMENT_CHANCE ?? 0.68)) continue;
+                    const dmAction = adminIntent(text);
+                    if (dmAction) {
+                        let targetGroup;
+                        try {
+                            targetGroup = await findNamedGroup(celia, text);
+                        } catch (error) {
+                            console.error('[Célia DM] Recherche du groupe impossible:', error.message);
+                        }
+                        if (!targetGroup) {
+                            await celia.sendMessage(chatId, { text: 'Indique le nom exact du groupe dans ton message pour que je sache où agir.' }, { quoted: message });
+                            continue;
+                        }
+                        const senderPhoneJid = senderIds.find(jid => jid.endsWith('@s.whatsapp.net'));
+                        const groupCommand = {
+                            ...message,
+                            key: {
+                                ...message.key,
+                                remoteJid: targetGroup.id,
+                                participant: senderJid,
+                                participantAlt: senderPhoneJid && senderPhoneJid !== senderJid ? senderPhoneJid : message.key.participantAlt,
+                            },
+                        };
+                        const groupInfo = await getGroupInfo(groupCommand, celia);
+                        const ownerInDm = checkIsOwner(senderJid, senderPhoneJid?.split('@')[0], message, celia);
+                        const permissions = getUserPermissions(senderJid, ownerInDm, Boolean(groupInfo.isAdmin));
+                        if (!permissions.canUseAdminCommands) {
+                            await celia.sendMessage(chatId, { text: 'Tu dois être propriétaire ou administrateur de ce groupe pour me demander ça.' }, { quoted: message });
+                            continue;
+                        }
+                        try {
+                            if (await handleAdminIntent(celia, groupCommand, text, [...getBotJids(celia)][0])) {
+                                await celia.sendMessage(chatId, { text: `J’ai traité ta demande pour le groupe « ${targetGroup.subject} ».` }, { quoted: message });
+                                continue;
+                            }
+                        } catch (error) {
+                            console.error('[Célia DM] Action de groupe impossible:', error.message);
+                            await celia.sendMessage(chatId, { text: 'Je n’ai pas pu effectuer cette action dans le groupe.' }, { quoted: message });
+                            continue;
                         }
                     }
                     if (!text) continue;
