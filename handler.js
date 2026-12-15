@@ -331,6 +331,11 @@ function isUnregistrationMessage(text) {
     return /^(?:se d[eé]sinscrire|d[eé]sinscrire|stop)$/i.test(text.trim());
 }
 
+function isCeliaPhotoRequest(text) {
+    return /\b(?:envoie(?:-moi|\s+)?|montre(?:-moi|\s+)?|partage(?:-moi|\s+)?|balance(?:-moi|\s+)?)\b[\s\S]{0,50}\b(?:photo|image|selfie)\b/i.test(text)
+        || /\b(?:peux|pourrais)-tu\s+m['’]envoyer\b[\s\S]{0,40}\b(?:photo|image|selfie)\b/i.test(text);
+}
+
 function hasBusyCommitment(text) {
     return /\b(?:je\s+suis\s+)?(?:occup[eé]e?|en\s+route|j['’]arrive|je\s+viens|je\s+suis\s+l[aà]|je\s+te\s+recontacte|je\s+te\s+rappelle|je\s+réponds?\s+(?:après|plus\s+tard)|je\s+parle\s+après|je\s+finis\s+(?:ça|un\s+truc)\s+et\s+je\s+te\s+réponds?)\b/i.test(text);
 }
@@ -825,6 +830,24 @@ export default function setupCeliaAIHandler(celia, config) {
                     }
                     if ((dmImage || dmSticker)
                         && Math.random() >= (config.DM_IMAGE_COMMENT_CHANCE ?? 0.68)) continue;
+                    if (isCeliaPhotoRequest(text)) {
+                        const photoPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), config.CELIA_PHOTO_PATH || 'media/celia-photo.jpg');
+                        try {
+                            const photo = await readFile(photoPath);
+                            const extension = path.extname(photoPath).toLowerCase();
+                            const mimetype = extension === '.png' ? 'image/png' : extension === '.webp' ? 'image/webp' : 'image/jpeg';
+                            await celia.sendMessage(chatId, {
+                                image: photo,
+                                mimetype,
+                                caption: `${config.CELIA_DISPLAY_NAME || 'Célia'}, ${config.CELIA_AGE || 18} ans.`,
+                                viewOnce: true,
+                            }, { quoted: message });
+                        } catch (error) {
+                            if (error.code !== 'ENOENT') console.error('[Célia DM] Envoi de la photo impossible:', error.message);
+                            await celia.sendMessage(chatId, { text: 'Ma photo n’est pas encore configurée ici.' }, { quoted: message });
+                        }
+                        continue;
+                    }
                     const dmAction = adminIntent(text);
                     if (dmAction) {
                         let targetGroup;
