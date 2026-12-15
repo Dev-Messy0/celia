@@ -14,6 +14,7 @@ const groupIdleTimers = new Map();
 const recentGroupMessages = new Map();
 const seenMessages = new Set();
 const replyQueues = new Map();
+const lastGroupReactions = new Map();
 const MAX_HISTORY = 8;
 let stickerCache;
 let geminiKeyCursor = 0;
@@ -133,6 +134,16 @@ function isTriggered(message, text, botJids) {
     const repliedToBot = [context.participant, context.participantAlt].filter(Boolean).some(matchesBot);
     const nameCalled = /(?:^|[^\p{L}\p{N}_])@?c[eé]lia(?:$|[^\p{L}\p{N}_])/iu.test(text);
     return mentionsBot || repliedToBot || nameCalled;
+}
+
+function getReactionForMessage(text = '') {
+    const value = text.toLocaleLowerCase('fr');
+    if (/\b(joyeux anniversaire|bon anniversaire|félicitations|felicitations|bravo|bien joué)\b/.test(value)) return '🎉';
+    if (/\b(condoléances|condoleances|courage|désolé pour toi|desole pour toi|mes pensées)\b/.test(value)) return '🤍';
+    if (/\b(merci|je te remercie|trop gentil|trop gentille)\b/.test(value)) return '🙏';
+    if (/\b(je t'aime|je t’adore|je t'adore|tu me manques)\b/.test(value)) return '❤️';
+    if (/\b(mdr|ptdr|lol|hilarant|trop drôle|trop drole)\b/.test(value) || /😂|🤣/.test(value)) return '😂';
+    return '';
 }
 
 function getBotJids(celia) {
@@ -460,6 +471,19 @@ export default function setupCeliaAIHandler(celia, config) {
             const isGroup = chatId.endsWith('@g.us');
             const extractedText = getMessageText(message.message).trim();
             let text = extractedText || (/^\[[^\]]+\]$/.test(messageInfo.body) ? '' : String(messageInfo.body || '').trim());
+            if (isGroup && text && typeof celia.sendMessage === 'function') {
+                const reaction = getReactionForMessage(text);
+                const senderKey = normalizeJid(messageInfo.sender || message.key.participantAlt || message.key.participant || '');
+                const reactionKey = `${chatId}:${senderKey}`;
+                const reactionCooldown = config.GROUP_REACTION_COOLDOWN_MS ?? 15000;
+                if (reaction && Date.now() - (lastGroupReactions.get(reactionKey) || 0) >= reactionCooldown
+                    && Math.random() < (config.GROUP_REACTION_CHANCE ?? 0.16)) {
+                    lastGroupReactions.set(reactionKey, Date.now());
+                    celia.sendMessage(chatId, { react: { text: reaction, key: message.key } })
+                        .catch(error => console.error('[Célia] Réaction impossible:', error.message));
+                }
+                if (lastGroupReactions.size > 2000) lastGroupReactions.clear();
+            }
             if (!isGroup) {
                 const senderIds = [message.key.remoteJid, message.key.remoteJidAlt, message.key.participant, message.key.participantAlt, messageInfo.sender]
                     .filter(value => typeof value === 'string' && value)
