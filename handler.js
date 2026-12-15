@@ -833,14 +833,17 @@ export default function setupCeliaAIHandler(celia, config) {
     };
 
     celia.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return;
+        if (type !== 'notify' && type !== 'append') return;
+        console.info(`[Célia messages] Événement ${type} reçu (${messages?.length || 0} message(s)).`);
         for (const message of messages || []) {
             const chatId = message.key?.remoteJid;
             const messageId = message.key?.id;
             if (!chatId || !messageId || message.key.fromMe) continue;
             const messageInfo = getMessageInfo(message, celia);
 
-            if (config.AUTO_READ_MESSAGES !== false && config.AUTO_READ_GROUP_MESSAGES !== false
+            const isGroup = chatId.endsWith('@g.us');
+            if (config.AUTO_READ_MESSAGES !== false
+                && (!isGroup || config.AUTO_READ_GROUP_MESSAGES !== false)
                 && typeof celia.readMessages === 'function') {
                 celia.readMessages([message.key]).catch(error => console.error('[Célia] Lecture auto impossible:', error.message));
             }
@@ -850,7 +853,14 @@ export default function setupCeliaAIHandler(celia, config) {
             seenMessages.add(dedupeKey);
             if (seenMessages.size > 5000) seenMessages.clear();
 
-            const isGroup = chatId.endsWith('@g.us');
+            // On marque les anciens messages synchronisés comme lus, mais on ne
+            // répond pas rétroactivement à un historique reçu après reconnexion.
+            if (type === 'append') {
+                const timestamp = Number(message.messageTimestamp?.toString?.() || message.messageTimestamp || 0);
+                const ageSeconds = timestamp ? Date.now() / 1000 - timestamp : Infinity;
+                if (ageSeconds > 120 || ageSeconds < -60) continue;
+            }
+
             const extractedText = getMessageText(message.message).trim();
             let text = extractedText || (/^\[[^\]]+\]$/.test(messageInfo.body) ? '' : String(messageInfo.body || '').trim());
             const stickerPackName = getStickerPackName(text);
