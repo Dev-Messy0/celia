@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import sharp from 'sharp';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
-import { checkIsOwner, getGroupInfo, getUserPermissions } from './Utils/messageUtils.js';
+import { checkIsOwner, getGroupInfo, getMessageInfo, getQuotedMessage, getUserPermissions } from './Utils/messageUtils.js';
 
 const promptPath = fileURLToPath(new URL('./system/celia-prompt.txt', import.meta.url));
 const histories = new Map();
@@ -65,19 +65,23 @@ function normalizeJid(jid = '') {
 
 function getContext(message) {
     const content = unwrapMessage(message.message);
-    return content.extendedTextMessage?.contextInfo
-        || content.imageMessage?.contextInfo
-        || content.videoMessage?.contextInfo
-        || content.audioMessage?.contextInfo
-        || {};
+    const context = Object.values(content).find(value => value && typeof value === 'object' && value.contextInfo)?.contextInfo || {};
+    const quoted = getQuotedMessage(message);
+    return {
+        ...context,
+        participant: context.participant || quoted?.sender,
+        participantAlt: context.participantAlt || context.remoteJid || context.remoteJidAlt,
+    };
 }
 
 function isTriggered(message, text, botJids) {
     const context = getContext(message);
     const botIds = botJids instanceof Set ? botJids : new Set([normalizeJid(botJids || '')]);
-    const mentionsBot = (context.mentionedJid || []).some(jid => botIds.has(normalizeJid(jid)));
-    const repliedToBot = botIds.has(normalizeJid(context.participant || ''));
-    return mentionsBot || repliedToBot || /\bc[eé]lia\b/i.test(text);
+    const matchesBot = jid => botIds.has(normalizeJid(jid));
+    const mentionsBot = (context.mentionedJid || []).some(matchesBot);
+    const repliedToBot = [context.participant, context.participantAlt].filter(Boolean).some(matchesBot);
+    const nameCalled = /(?:^|[^\p{L}\p{N}_])@?c[eé]lia(?:$|[^\p{L}\p{N}_])/iu.test(text);
+    return mentionsBot || repliedToBot || nameCalled;
 }
 
 function getBotJids(celia) {
@@ -133,8 +137,7 @@ function isUnregistrationMessage(text) {
 async function generateReply(prompt, history, speaker, messageText, config) {
     const apiKey = config.GEMINI_API_KEY;
     if (!apiKey) {
-        console.warn('[Célia IA] CELIA_GEMINI_API_KEY manquante.');
-        return null;
+        throw new Error('Clé Gemini absente de la configuration.');
     }
 
     const model = config.GEMINI_MODEL;
@@ -162,13 +165,15 @@ async function generateReply(prompt, history, speaker, messageText, config) {
         );
         if (!response.ok) {
             console.error(`[Célia IA] Gemini HTTP ${response.status}`);
-            return null;
+            throw new Error(`Gemini HTTP ${response.status}`);
         }
         const result = await response.json();
-        return result.candidates?.[0]?.content?.parts
+        const answer = result.candidates?.[0]?.content?.parts
             ?.map(part => part.text || '')
             .join('')
             .trim() || null;
+        if (!answer) throw new Error('Gemini a renvoyé une réponse vide.');
+        return answer;
     } finally {
         clearTimeout(timeout);
     }
@@ -396,6 +401,7 @@ export default function setupCeliaAIHandler(celia, config) {
             const chatId = message.key?.remoteJid;
             const messageId = message.key?.id;
             if (!chatId || !messageId || message.key.fromMe) continue;
+            const messageInfo = getMessageInfo(message, celia);
 
             if (config.AUTO_READ_MESSAGES !== false && config.AUTO_READ_GROUP_MESSAGES !== false
                 && typeof celia.readMessages === 'function') {
@@ -410,9 +416,10 @@ export default function setupCeliaAIHandler(celia, config) {
             if (isViewOnce(message.message)) continue;
 
             const isGroup = chatId.endsWith('@g.us');
-            let text = getMessageText(message.message).trim();
+            const extractedText = getMessageText(message.message).trim();
+            let text = extractedText || (/^\[[^\]]+\]$/.test(messageInfo.body) ? '' : String(messageInfo.body || '').trim());
             if (!isGroup) {
-                const senderIds = [message.key.remoteJid, message.key.remoteJidAlt, message.key.participant, message.key.participantAlt]
+                const senderIds = [message.key.remoteJid, message.key.remoteJidAlt, message.key.participant, message.key.participantAlt, messageInfo.sender]
                     .filter(value => typeof value === 'string' && value)
                     .map(normalizeJid);
                 const senderJid = senderIds[0];
@@ -456,6 +463,35 @@ export default function setupCeliaAIHandler(celia, config) {
                         }
                         continue;
                     }
+                    const dmContent = unwrapMessage(message.message);
+                    const dmAudio = dmContent.audioMessage;
+                    const dmImage = dmContent.imageMessage;
+                    if (!text && dmAudio && config.GEMINI_API_KEY) {
+                        const fileLength = Number(dmAudio.fileLength || 0);
+                        if (fileLength <= 15 * 1024 * 1024) {
+                            try {
+                                const audio = await downloadMediaMessage(message, 'buffer', {}, {
+                                    logger: console,
+                                    reuploadRequest: celia.updateMediaMessage,
+                                });
+                                text = await transcribeAudio(audio, String(dmAudio.mimetype || 'audio/ogg').split(';')[0].trim(), config);
+                            } catch (error) {
+                                console.error('[Célia DM] Transcription audio impossible:', error.message);
+                            }
+                        }
+                    }
+                    if (dmImage && config.GEMINI_API_KEY) {
+                        try {
+                            const image = await downloadMediaMessage(message, 'buffer', {}, {
+                                logger: console,
+                                reuploadRequest: celia.updateMediaMessage,
+                            });
+                            const description = await describeImage(image, String(dmImage.mimetype || 'image/jpeg').split(';')[0].trim(), dmImage.caption || text, config);
+                            if (description) text = `${text ? `Légende : ${text}\n` : ''}Description de l’image : ${description}`;
+                        } catch (error) {
+                            console.error('[Célia DM] Lecture image impossible:', error.message);
+                        }
+                    }
                     if (!text) continue;
 
                     const dmCooldownKey = `dm:${senderJid}`;
@@ -470,7 +506,8 @@ export default function setupCeliaAIHandler(celia, config) {
                         const history = histories.get(historyKey) || [];
                         const speaker = registeredContact.name || message.pushName || senderJid.split('@')[0] || 'Toi';
                         await celia.sendPresenceUpdate('composing', chatId);
-                        const answer = await generateReply(prompt, history, speaker, text, config);
+                        const dmPrompt = `${prompt}\n\nCONVERSATION PRIVÉE APRÈS INSCRIPTION\nCette personne s’est inscrite explicitement aux échanges privés. Tu peux répondre normalement à ses DM. Ne lui demande pas une autorisation supplémentaire, ne la menace pas de blocage et ne prétends pas que les DM sont interdits. Garde ta personnalité habituelle.`;
+                        const answer = await generateReply(dmPrompt, history, speaker, text, config);
                         if (!answer) {
                             await celia.sendPresenceUpdate('paused', chatId);
                             continue;
@@ -486,6 +523,7 @@ export default function setupCeliaAIHandler(celia, config) {
                     } catch (error) {
                         await celia.sendPresenceUpdate('paused', chatId).catch(() => {});
                         console.error('[Célia DM] Erreur de réponse:', error.message);
+                        await celia.sendMessage(chatId, { text: 'Je n’arrive pas à répondre pour le moment. Réessaie dans un instant.' }, { quoted: message }).catch(() => {});
                     }
                 } catch (error) {
                     console.error('[Célia inscriptions] Traitement impossible:', error.message);
@@ -517,7 +555,7 @@ export default function setupCeliaAIHandler(celia, config) {
             if (!botJids.size) continue;
 
             const triggered = isTriggered(message, text, botJids);
-            const senderJid = normalizeJid(message.key.participant || '');
+            const senderJid = normalizeJid(messageInfo.sender || message.key.participantAlt || message.key.participant || '');
             const randomChance = config.RANDOM_GROUP_REPLY_CHANCE ?? 0.035;
             const authorCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90000;
             if (imageMessage && config.GEMINI_API_KEY) {
@@ -534,7 +572,7 @@ export default function setupCeliaAIHandler(celia, config) {
                 }
             }
             if (!text) text = 'Un membre a partagé une image dans le groupe.';
-            const speaker = message.pushName || message.key.participant?.split('@')[0] || 'Membre';
+            const speaker = message.pushName || senderJid.split('@')[0] || 'Membre';
             const recent = recentGroupMessages.get(groupId) || [];
             recent.push(`${speaker}: ${text}`);
             recentGroupMessages.set(groupId, recent.slice(-12));
@@ -599,6 +637,9 @@ export default function setupCeliaAIHandler(celia, config) {
             } catch (error) {
                 await celia.sendPresenceUpdate('paused', groupId).catch(() => {});
                 console.error('[Célia IA] Erreur de réponse:', error.message);
+                if (triggered) {
+                    await celia.sendMessage(groupId, { text: 'Je n’arrive pas à répondre pour le moment. Réessaie dans un instant.' }, { quoted: message }).catch(() => {});
+                }
             }
         }
     });

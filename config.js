@@ -7,7 +7,7 @@ const config = {
   PORT: 3777,
   ADMIN_PASSWORD_SHA256: "673047c52addd64a8c68182504c348c552571c1ce9f552e82ab6ec32f40cf424",
   GEMINI_API_KEY: "AIzaSyCUT_16OIwK7_i1HB1qm9pyZfgqKg5QXhU",
-  GEMINI_MODEL: "gemini-2.5-flash",
+  GEMINI_MODEL: "gemini-3.5-flash-lite",
   GEMINI_TRANSCRIBE_MODEL: "gemini-3.8-flash",
   GEMINI_TTS_MODEL: "gemini-3.8-flash-tts",
   GEMINI_TTS_VOICE: "Leda",
