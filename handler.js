@@ -16,6 +16,46 @@ const seenMessages = new Set();
 const MAX_HISTORY = 8;
 const GROUP_COOLDOWN_MS = 2500;
 let stickerCache;
+let geminiKeyCursor = 0;
+
+function getGeminiApiKeys(config) {
+    return [...new Set([...(Array.isArray(config.GEMINI_API_KEYS) ? config.GEMINI_API_KEYS : []), config.GEMINI_API_KEY]
+        .filter(key => typeof key === 'string' && key.trim())
+        .map(key => key.trim()))];
+}
+
+function hasGeminiApiKey(config) {
+    return getGeminiApiKeys(config).length > 0;
+}
+
+async function fetchWithGeminiKeyFallback(url, options, config) {
+    const keys = getGeminiApiKeys(config);
+    if (!keys.length) throw new Error('Clé Gemini absente de la configuration.');
+
+    let lastResponse;
+    for (let offset = 0; offset < keys.length; offset++) {
+        const keyIndex = (geminiKeyCursor + offset) % keys.length;
+        const headers = new Headers(options.headers || {});
+        headers.set('x-goog-api-key', keys[keyIndex]);
+        try {
+            const response = await fetch(url, { ...options, headers });
+            if (response.ok) {
+                geminiKeyCursor = (keyIndex + 1) % keys.length;
+                return response;
+            }
+
+            lastResponse = response;
+            const retryable = [400, 401, 403, 404, 429, 500, 502, 503, 504].includes(response.status);
+            if (!retryable || offset === keys.length - 1) return response;
+            console.warn(`[Célia IA] Une clé Gemini a échoué (HTTP ${response.status}); essai de la clé de secours ${offset + 1}/${keys.length - 1}.`);
+            await response.arrayBuffer();
+        } catch (error) {
+            if (offset === keys.length - 1) throw error;
+            console.warn(`[Célia IA] Requête Gemini impossible (${error.name}); essai d’une clé de secours.`);
+        }
+    }
+    return lastResponse;
+}
 
 const stickerDesigns = [
     '<circle cx="256" cy="256" r="190" fill="#ffd447"/><ellipse cx="185" cy="220" rx="22" ry="32" fill="#34241b"/><ellipse cx="327" cy="220" rx="22" ry="32" fill="#34241b"/><path d="M160 290 Q256 410 352 290 Q340 390 256 390 Q172 390 160 290Z" fill="#54201f"/><path d="M202 333 Q256 356 310 333" fill="none" stroke="#fff" stroke-width="17" stroke-linecap="round"/>',
@@ -135,8 +175,7 @@ function isUnregistrationMessage(text) {
 }
 
 async function generateReply(prompt, history, speaker, messageText, config) {
-    const apiKey = config.GEMINI_API_KEY;
-    if (!apiKey) {
+    if (!hasGeminiApiKey(config)) {
         throw new Error('Clé Gemini absente de la configuration.');
     }
 
@@ -144,14 +183,11 @@ async function generateReply(prompt, history, speaker, messageText, config) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 30000);
     try {
-        const response = await fetch(
+        const response = await fetchWithGeminiKeyFallback(
             `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
             {
                 method: 'POST',
-                headers: {
-                    'content-type': 'application/json',
-                    'x-goog-api-key': apiKey,
-                },
+                headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({
                     systemInstruction: { parts: [{ text: prompt }] },
                     contents: [
@@ -162,6 +198,7 @@ async function generateReply(prompt, history, speaker, messageText, config) {
                 }),
                 signal: controller.signal,
             },
+            config,
         );
         if (!response.ok) {
             console.error(`[Célia IA] Gemini HTTP ${response.status}`);
@@ -183,12 +220,9 @@ async function transcribeAudio(audio, mimeType, config) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 30000);
     try {
-        const response = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        const response = await fetchWithGeminiKeyFallback('https://generativelanguage.googleapis.com/v1beta/interactions', {
             method: 'POST',
-            headers: {
-                'content-type': 'application/json',
-                'x-goog-api-key': config.GEMINI_API_KEY,
-            },
+            headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
                 model: config.GEMINI_TRANSCRIBE_MODEL,
                 input: [
@@ -197,7 +231,7 @@ async function transcribeAudio(audio, mimeType, config) {
                 ],
             }),
             signal: controller.signal,
-        });
+        }, config);
         if (!response.ok) {
             console.error(`[Célia transcription] Gemini HTTP ${response.status}`);
             return '';
@@ -213,11 +247,11 @@ async function transcribeAudio(audio, mimeType, config) {
 }
 
 async function describeImage(image, mimeType, caption, config) {
-    const response = await fetch(
+    const response = await fetchWithGeminiKeyFallback(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.GEMINI_MODEL)}:generateContent`,
         {
             method: 'POST',
-            headers: { 'content-type': 'application/json', 'x-goog-api-key': config.GEMINI_API_KEY },
+            headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
                 contents: [{ role: 'user', parts: [
                     { text: `Décris cette image en français pour que Célia comprenne le contexte du groupe. Lis le texte visible si possible. Légende éventuelle : ${caption || '(aucune)'}` },
@@ -226,6 +260,7 @@ async function describeImage(image, mimeType, caption, config) {
                 generationConfig: { maxOutputTokens: 180, temperature: 0.3 },
             }),
         },
+        config,
     );
     if (!response.ok) {
         console.error(`[Célia vision] Gemini HTTP ${response.status}`);
@@ -298,18 +333,14 @@ async function handleAdminIntent(celia, message, text, botJid) {
 }
 
 async function generateVoice(text, config) {
-    const apiKey = config.GEMINI_API_KEY;
-    if (!apiKey) return null;
+    if (!hasGeminiApiKey(config)) return null;
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 45000);
     try {
-        const response = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        const response = await fetchWithGeminiKeyFallback('https://generativelanguage.googleapis.com/v1beta/interactions', {
             method: 'POST',
-            headers: {
-                'content-type': 'application/json',
-                'x-goog-api-key': apiKey,
-            },
+            headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
                 model: config.GEMINI_TTS_MODEL,
                 input: [{
@@ -327,7 +358,7 @@ async function generateVoice(text, config) {
                 generation_config: { speech_config: [{ voice: config.GEMINI_TTS_VOICE }] },
             }),
             signal: controller.signal,
-        });
+        }, config);
         if (!response.ok) {
             const details = await response.text();
             console.error(`[Célia TTS] Gemini HTTP ${response.status}: ${details.slice(0, 300)}`);
@@ -466,7 +497,7 @@ export default function setupCeliaAIHandler(celia, config) {
                     const dmContent = unwrapMessage(message.message);
                     const dmAudio = dmContent.audioMessage;
                     const dmImage = dmContent.imageMessage;
-                    if (!text && dmAudio && config.GEMINI_API_KEY) {
+                    if (!text && dmAudio && hasGeminiApiKey(config)) {
                         const fileLength = Number(dmAudio.fileLength || 0);
                         if (fileLength <= 15 * 1024 * 1024) {
                             try {
@@ -480,7 +511,7 @@ export default function setupCeliaAIHandler(celia, config) {
                             }
                         }
                     }
-                    if (dmImage && config.GEMINI_API_KEY) {
+                    if (dmImage && hasGeminiApiKey(config)) {
                         try {
                             const image = await downloadMediaMessage(message, 'buffer', {}, {
                                 logger: console,
@@ -534,7 +565,7 @@ export default function setupCeliaAIHandler(celia, config) {
             const groupId = chatId;
             if (!text) {
                 const audioMessage = unwrapMessage(message.message).audioMessage;
-                if (audioMessage && config.GEMINI_API_KEY) {
+                if (audioMessage && hasGeminiApiKey(config)) {
                     const fileLength = Number(audioMessage.fileLength || 0);
                     if (fileLength > 15 * 1024 * 1024) continue;
                     try {
@@ -558,7 +589,7 @@ export default function setupCeliaAIHandler(celia, config) {
             const senderJid = normalizeJid(messageInfo.sender || message.key.participantAlt || message.key.participant || '');
             const randomChance = config.RANDOM_GROUP_REPLY_CHANCE ?? 0.035;
             const authorCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90000;
-            if (imageMessage && config.GEMINI_API_KEY) {
+            if (imageMessage && hasGeminiApiKey(config)) {
                 try {
                     const image = await downloadMediaMessage(message, 'buffer', {}, {
                         logger: console,

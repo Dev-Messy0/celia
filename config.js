@@ -6,7 +6,12 @@ const config = {
   HOST: "0.0.0.0",
   PORT: 3777,
   ADMIN_PASSWORD_SHA256: "673047c52addd64a8c68182504c348c552571c1ce9f552e82ab6ec32f40cf424",
-  GEMINI_API_KEY: "AIzaSyCUT_16OIwK7_i1HB1qm9pyZfgqKg5QXhU",
+  GEMINI_API_KEYS: [
+    "AIzaSyCUT_16OIwK7_i1HB1qm9pyZfgqKg5QXhU",
+    "AQ.Ab8RN6IB1_tp_X4-t8WRTIk4k3Dgb8pcJyMNmbXnkq50h4Pm7Q",
+    "AIzaSyBvxAFDTcpDCsAhM22AbnMchdElpamNGLw",
+    "AQ.Ab8RN6IRb8JX6YhfSK4O5wIMDoiXhYf1NTE92T5Bw5oR-NSryQ"
+  ],
   GEMINI_MODEL: "gemini-3.5-flash-lite",
   GEMINI_TRANSCRIBE_MODEL: "gemini-3.8-flash",
   GEMINI_TTS_MODEL: "gemini-3.8-flash-tts",
