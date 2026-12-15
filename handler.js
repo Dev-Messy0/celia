@@ -30,6 +30,14 @@ async function enqueueReply(chatId, task) {
     }
 }
 
+function limitReplyLength(value, limit = 350) {
+    const answer = String(value || '').trim();
+    if (answer.length <= limit) return answer;
+    const shortened = answer.slice(0, Math.max(1, limit - 1));
+    const boundary = shortened.lastIndexOf(' ');
+    return `${shortened.slice(0, boundary > limit * 0.65 ? boundary : shortened.length).trim()}…`;
+}
+
 function getGeminiApiKeys(config) {
     return [...new Set([...(Array.isArray(config.GEMINI_API_KEYS) ? config.GEMINI_API_KEYS : []), config.GEMINI_API_KEY]
         .filter(key => typeof key === 'string' && key.trim())
@@ -144,6 +152,19 @@ function getReactionForMessage(text = '') {
     if (/\b(je t'aime|je t’adore|je t'adore|tu me manques)\b/.test(value)) return '❤️';
     if (/\b(mdr|ptdr|lol|hilarant|trop drôle|trop drole)\b/.test(value) || /😂|🤣/.test(value)) return '😂';
     return '';
+}
+
+function maybeReactToMessage(celia, chatId, message, text, senderKey, config) {
+    const reaction = getReactionForMessage(text);
+    if (!reaction) return;
+    const reactionKey = `${chatId}:${senderKey}`;
+    const cooldown = config.GROUP_REACTION_COOLDOWN_MS ?? 15000;
+    if (Date.now() - (lastGroupReactions.get(reactionKey) || 0) < cooldown
+        || Math.random() >= (config.GROUP_REACTION_CHANCE ?? 0.16)) return;
+    lastGroupReactions.set(reactionKey, Date.now());
+    celia.sendMessage(chatId, { react: { text: reaction, key: message.key } })
+        .catch(error => console.error('[Célia] Réaction impossible:', error.message));
+    if (lastGroupReactions.size > 2000) lastGroupReactions.clear();
 }
 
 function getBotJids(celia) {
@@ -472,17 +493,8 @@ export default function setupCeliaAIHandler(celia, config) {
             const extractedText = getMessageText(message.message).trim();
             let text = extractedText || (/^\[[^\]]+\]$/.test(messageInfo.body) ? '' : String(messageInfo.body || '').trim());
             if (isGroup && text && typeof celia.sendMessage === 'function') {
-                const reaction = getReactionForMessage(text);
                 const senderKey = normalizeJid(messageInfo.sender || message.key.participantAlt || message.key.participant || '');
-                const reactionKey = `${chatId}:${senderKey}`;
-                const reactionCooldown = config.GROUP_REACTION_COOLDOWN_MS ?? 15000;
-                if (reaction && Date.now() - (lastGroupReactions.get(reactionKey) || 0) >= reactionCooldown
-                    && Math.random() < (config.GROUP_REACTION_CHANCE ?? 0.16)) {
-                    lastGroupReactions.set(reactionKey, Date.now());
-                    celia.sendMessage(chatId, { react: { text: reaction, key: message.key } })
-                        .catch(error => console.error('[Célia] Réaction impossible:', error.message));
-                }
-                if (lastGroupReactions.size > 2000) lastGroupReactions.clear();
+                maybeReactToMessage(celia, chatId, message, text, senderKey, config);
             }
             if (!isGroup) {
                 const senderIds = [message.key.remoteJid, message.key.remoteJidAlt, message.key.participant, message.key.participantAlt, messageInfo.sender]
@@ -546,6 +558,9 @@ export default function setupCeliaAIHandler(celia, config) {
                         }
                         continue;
                     }
+                    if (text && typeof celia.sendMessage === 'function') {
+                        maybeReactToMessage(celia, chatId, message, text, senderJid, config);
+                    }
                     const dmContent = unwrapMessage(message.message);
                     const dmAudio = dmContent.audioMessage;
                     const dmImage = dmContent.imageMessage;
@@ -588,8 +603,21 @@ export default function setupCeliaAIHandler(celia, config) {
                             const dmPrompt = `${prompt}\n\nCONVERSATION PRIVÉE APRÈS INSCRIPTION\nCette personne s’est inscrite explicitement aux échanges privés. Tu peux répondre normalement à ses DM. Ne lui demande pas une autorisation supplémentaire, ne la menace pas de blocage et ne prétends pas que les DM sont interdits. Garde ta personnalité habituelle.`;
                             const answer = await generateReply(dmPrompt, history, speaker, text, config);
                             if (!answer) return;
-                            const reply = answer.slice(0, 1800);
-                            await celia.sendMessage(chatId, { text: reply }, { quoted: message });
+                            const reply = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
+                            const sendAsAudio = reply.length >= 18 && Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
+                            const audio = sendAsAudio ? await generateVoice(reply, config) : null;
+                            if (audio) {
+                                const opusAudio = await toOpusVoiceNote(audio);
+                                await celia.sendPresenceUpdate('recording', chatId);
+                                await celia.sendMessage(chatId, opusAudio
+                                    ? { audio: opusAudio, mimetype: 'audio/ogg; codecs=opus', ptt: true }
+                                    : { audio, mimetype: 'audio/wav', ptt: false }, { quoted: message });
+                            } else {
+                                await celia.sendMessage(chatId, { text: reply }, { quoted: message });
+                            }
+                            if (Math.random() < (config.STICKER_REPLY_CHANCE ?? 0.72)) {
+                                await celia.sendMessage(chatId, { sticker: await makeSticker() });
+                            }
                             histories.set(historyKey, [
                                 ...history,
                                 { role: 'user', parts: [{ text: `${speaker}: ${text}` }] },
@@ -687,7 +715,7 @@ export default function setupCeliaAIHandler(celia, config) {
                 const answer = await generateReply(prompt, history, speaker, messageForModel, config);
                 if (!answer || (!triggered && /^\[SKIP\]$/i.test(answer.trim()))) return;
 
-                const trimmedAnswer = answer.slice(0, 1800);
+                const trimmedAnswer = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
                 await celia.sendPresenceUpdate('composing', groupId);
                 const sendAsAudio = trimmedAnswer.length >= 18 && Math.random() < config.AUDIO_REPLY_CHANCE;
                 const audio = sendAsAudio ? await generateVoice(trimmedAnswer, config) : null;
