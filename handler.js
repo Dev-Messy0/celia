@@ -1,13 +1,15 @@
-import { appendFile, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import sharp from 'sharp';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import { checkIsOwner, getGroupInfo, getMessageInfo, getQuotedMessage, getUserPermissions } from './Utils/messageUtils.js';
 
 const promptPath = fileURLToPath(new URL('./system/celia-prompt.txt', import.meta.url));
 const histories = new Map();
+const memoryWriteQueues = new Map();
 const lastResponses = new Map();
 const lastAuthorResponses = new Map();
 const groupIdleTimers = new Map();
@@ -20,7 +22,9 @@ const dmFollowupTimers = new Map();
 const knownOwnMessages = new Set();
 const ownMessagesPath = fileURLToPath(new URL('./data/celia-own-messages.txt', import.meta.url));
 let ownMessagesLoaded;
-const MAX_HISTORY = 8;
+const MAX_HISTORY = 16;
+const MEMORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const MEMORY_MAX_CHARS = 1200;
 let geminiKeyCursor = 0;
 
 async function enqueueReply(chatId, task) {
@@ -149,22 +153,14 @@ function unwrapMessage(message = {}) {
     let current = message;
     for (let i = 0; i < 5; i++) {
         const wrapped = current.ephemeralMessage?.message
-            || current.documentWithCaptionMessage?.message;
+            || current.documentWithCaptionMessage?.message
+            || current.viewOnceMessage?.message
+            || current.viewOnceMessageV2?.message
+            || current.viewOnceMessageV2Extension?.message;
         if (!wrapped) break;
         current = wrapped;
     }
     return current;
-}
-
-function isViewOnce(message = {}) {
-    let current = message;
-    for (let i = 0; i < 5; i++) {
-        if (current.viewOnceMessage || current.viewOnceMessageV2 || current.viewOnceMessageV2Extension) return true;
-        const wrapped = current.ephemeralMessage?.message || current.documentWithCaptionMessage?.message;
-        if (!wrapped) return false;
-        current = wrapped;
-    }
-    return false;
 }
 
 function getMessageText(message) {
@@ -280,6 +276,7 @@ function getBotJids(celia) {
 const registrationsPath = fileURLToPath(new URL('./data/registered-users.json', import.meta.url));
 const statusStatePath = fileURLToPath(new URL('./data/celia-status-published.json', import.meta.url));
 const statusContactsPath = fileURLToPath(new URL('./data/celia-status-contacts.json', import.meta.url));
+const conversationMemoryDirectory = fileURLToPath(new URL('./data/conversations/', import.meta.url));
 let registrationsPromise;
 
 function todayInTimeZone(timeZone) {
@@ -307,6 +304,54 @@ async function writeJsonFile(filePath, data) {
     const temporaryPath = `${filePath}.tmp`;
     await writeFile(temporaryPath, JSON.stringify(data, null, 2), { mode: 0o600 });
     await rename(temporaryPath, filePath);
+}
+
+function conversationMemoryPath(historyKey) {
+    const digest = createHash('sha256').update(String(historyKey)).digest('hex');
+    return path.join(conversationMemoryDirectory, `${digest}.json`);
+}
+
+function normalizeConversationHistory(history) {
+    if (!Array.isArray(history)) return [];
+    return history.slice(-MAX_HISTORY).flatMap(item => {
+        if (!['user', 'model'].includes(item?.role) || !Array.isArray(item.parts)) return [];
+        const parts = item.parts.flatMap(part => {
+            if (typeof part?.text !== 'string') return [];
+            const text = part.text.trim().slice(0, MEMORY_MAX_CHARS);
+            return text ? [{ text }] : [];
+        });
+        return parts.length ? [{ role: item.role, parts }] : [];
+    });
+}
+
+async function loadConversationHistory(historyKey) {
+    if (histories.has(historyKey)) return histories.get(historyKey);
+    const filePath = conversationMemoryPath(historyKey);
+    const stored = await readJsonFile(filePath, null);
+    const fresh = stored && Date.now() - Number(stored.savedAt || 0) <= MEMORY_RETENTION_MS;
+    const history = fresh ? normalizeConversationHistory(stored.history) : [];
+    if (stored && !fresh) await unlink(filePath).catch(() => {});
+    histories.set(historyKey, history);
+    return history;
+}
+
+async function saveConversationHistory(historyKey, history) {
+    const normalized = normalizeConversationHistory(history);
+    histories.set(historyKey, normalized);
+    const filePath = conversationMemoryPath(historyKey);
+    const previous = memoryWriteQueues.get(historyKey) || Promise.resolve();
+    const next = previous.catch(() => {}).then(() => writeJsonFile(filePath, {
+        savedAt: Date.now(),
+        history: normalized,
+    }));
+    memoryWriteQueues.set(historyKey, next);
+    try {
+        await next;
+    } catch (error) {
+        console.warn('[Célia mémoire] Sauvegarde impossible; le contexte reste disponible jusqu’au prochain redémarrage:', error.message);
+    } finally {
+        if (memoryWriteQueues.get(historyKey) === next) memoryWriteQueues.delete(historyKey);
+    }
 }
 
 function addStatusContact(contacts, contact) {
@@ -466,7 +511,7 @@ async function generateReply(prompt, history, speaker, messageText, config) {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({
-                    systemInstruction: { parts: [{ text: prompt }] },
+                    systemInstruction: { parts: [{ text: `${prompt}\n\nMÉMOIRE ET COHÉRENCE\nUtilise l’historique comme le fil réel de la conversation. Repère clairement qui a écrit chaque message. Réponds d’abord au dernier message reçu, sans inventer de propos ni d’événements. Garde en tête ce que tu as déjà dit, évite de te contredire et ne répète pas une réponse déjà donnée. Si le contexte ne permet pas de comprendre une référence, demande brièvement une précision.` }] },
                     contents: [
                         ...history,
                         { role: 'user', parts: [{ text: `${speaker}: ${messageText}` }] },
@@ -497,15 +542,16 @@ async function transcribeAudio(audio, mimeType, config) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 30000);
     try {
-        const response = await fetchWithGeminiKeyFallback('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        const response = await fetchWithGeminiKeyFallback(
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.GEMINI_TRANSCRIBE_MODEL || config.GEMINI_MODEL)}:generateContent`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
-                model: config.GEMINI_TRANSCRIBE_MODEL,
-                input: [
-                    { type: 'text', text: 'Transcris exactement les paroles de cet audio. Réponds uniquement avec la transcription, sans commentaire.' },
-                    { type: 'audio', data: audio.toString('base64'), mime_type: mimeType },
-                ],
+                contents: [{ role: 'user', parts: [
+                    { text: 'Écoute attentivement cette note vocale WhatsApp. Transcris fidèlement les paroles en français, en conservant les noms propres et les expressions. Réponds uniquement par la transcription, sans commentaire.' },
+                    { inline_data: { mime_type: mimeType || 'audio/ogg', data: audio.toString('base64') } },
+                ] }],
+                generationConfig: { maxOutputTokens: 1200, temperature: 0.1 },
             }),
             signal: controller.signal,
         }, config);
@@ -514,10 +560,10 @@ async function transcribeAudio(audio, mimeType, config) {
             return '';
         }
         const result = await response.json();
-        return (result.output_text || result.steps?.flatMap(step => step.content || [])
-            .filter(item => item.type === 'text')
-            .map(item => item.text || '')
-            .join(' ') || '').trim();
+        const transcript = result.candidates?.[0]?.content?.parts
+            ?.map(part => part.text || '').join(' ').trim() || '';
+        if (!transcript) console.warn('[Célia transcription] Gemini a reçu l’audio mais n’a renvoyé aucune transcription.');
+        return transcript;
     } finally {
         clearTimeout(timeout);
     }
@@ -732,7 +778,7 @@ export default function setupCeliaAIHandler(celia, config) {
                 try {
                     promptPromise ||= readFile(promptPath, 'utf8');
                     const prompt = await promptPromise;
-                    const history = histories.get(followup.historyKey) || [];
+                    const history = await loadConversationHistory(followup.historyKey);
                     const answer = await generateReply(
                         `${prompt}\n\nRELANCE PRIVÉE\nLa personne a lu le dernier message sans répondre. Décide si une petite relance est naturelle dans ce contexte. N'insiste pas, ne reproche rien et ne parle jamais des accusés de lecture. Si la conversation ne demande aucune suite, si la personne avait dit qu'elle était occupée, qu'elle arrivait ou qu'elle répondrait plus tard, réponds exactement [SKIP]. Sinon, écris un seul message bref et léger.`,
                         history,
@@ -748,7 +794,7 @@ export default function setupCeliaAIHandler(celia, config) {
                     const reply = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
                     await celia.sendMessage(followup.chatId, { text: reply });
                     pendingDmFollowups.delete(followupKey);
-                    histories.set(followup.historyKey, [
+                    await saveConversationHistory(followup.historyKey, [
                         ...history,
                         { role: 'user', parts: [{ text: `${followup.speaker}: [a lu sans répondre]` }] },
                         { role: 'model', parts: [{ text: reply }] },
@@ -770,7 +816,7 @@ export default function setupCeliaAIHandler(celia, config) {
             try {
                 promptPromise ||= readFile(promptPath, 'utf8');
                 const prompt = await promptPromise;
-                const history = histories.get(groupId) || [];
+                const history = await loadConversationHistory(groupId);
                 const recent = recentGroupMessages.get(groupId) || [];
                 if (!history.length && !recent.length) return;
                 const answer = await generateReply(prompt, history, 'Le groupe',
@@ -803,8 +849,6 @@ export default function setupCeliaAIHandler(celia, config) {
             if (seenMessages.has(dedupeKey)) continue;
             seenMessages.add(dedupeKey);
             if (seenMessages.size > 5000) seenMessages.clear();
-
-            if (isViewOnce(message.message)) continue;
 
             const isGroup = chatId.endsWith('@g.us');
             const extractedText = getMessageText(message.message).trim();
@@ -911,7 +955,7 @@ export default function setupCeliaAIHandler(celia, config) {
                     const dmAudio = dmContent.audioMessage;
                     const dmImage = dmContent.imageMessage;
                     const dmSticker = dmContent.stickerMessage;
-                    if (!text && dmAudio && hasGeminiApiKey(config)) {
+                    if (dmAudio && hasGeminiApiKey(config)) {
                         const fileLength = Number(dmAudio.fileLength || 0);
                         if (fileLength <= 15 * 1024 * 1024) {
                             try {
@@ -919,7 +963,8 @@ export default function setupCeliaAIHandler(celia, config) {
                                     logger: console,
                                     reuploadRequest: celia.updateMediaMessage,
                                 });
-                                text = await transcribeAudio(audio, String(dmAudio.mimetype || 'audio/ogg').split(';')[0].trim(), config);
+                                const transcript = await transcribeAudio(audio, String(dmAudio.mimetype || 'audio/ogg').split(';')[0].trim(), config);
+                                if (transcript) text = `${text ? `${text}\n` : ''}Transcription de l’audio : ${transcript}`;
                             } catch (error) {
                                 console.error('[Célia DM] Transcription audio impossible:', error.message);
                             }
@@ -1008,6 +1053,10 @@ export default function setupCeliaAIHandler(celia, config) {
                             continue;
                         }
                     }
+                    if (!text && dmAudio) {
+                        await celia.sendMessage(chatId, { text: 'Je n’ai pas réussi à comprendre cet audio. Tu peux me le renvoyer ou m’écrire ce que tu disais ?' }, { quoted: message }).catch(() => {});
+                        continue;
+                    }
                     if (!text) continue;
 
                     try {
@@ -1016,7 +1065,7 @@ export default function setupCeliaAIHandler(celia, config) {
                         await enqueueReply(chatId, async () => {
                             promptPromise ||= readFile(promptPath, 'utf8');
                             const prompt = await promptPromise;
-                            const history = histories.get(historyKey) || [];
+                            const history = await loadConversationHistory(historyKey);
                             const wantsAudio = Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
                             await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', chatId);
                             const dmPrompt = `${prompt}\n\nCONVERSATION PRIVÉE APRÈS INSCRIPTION\nCette personne s’est inscrite explicitement aux échanges privés. Tu peux répondre normalement à ses DM. Ne lui demande pas une autorisation supplémentaire, ne la menace pas de blocage et ne prétends pas que les DM sont interdits. Garde ta personnalité habituelle.`;
@@ -1046,7 +1095,7 @@ export default function setupCeliaAIHandler(celia, config) {
                                 const sticker = await makeSticker();
                                 if (sticker) await celia.sendMessage(chatId, { sticker });
                             }
-                            histories.set(historyKey, [
+                            await saveConversationHistory(historyKey, [
                                 ...history,
                                 { role: 'user', parts: [{ text: `${speaker}: ${text}` }] },
                                 { role: 'model', parts: [{ text: reply }] },
@@ -1065,7 +1114,7 @@ export default function setupCeliaAIHandler(celia, config) {
             }
 
             const groupId = chatId;
-            if (!text) {
+            {
                 const audioMessage = unwrapMessage(message.message).audioMessage;
                 if (audioMessage && hasGeminiApiKey(config)) {
                     const fileLength = Number(audioMessage.fileLength || 0);
@@ -1076,7 +1125,8 @@ export default function setupCeliaAIHandler(celia, config) {
                             reuploadRequest: celia.updateMediaMessage,
                         });
                         const mimeType = String(audioMessage.mimetype || 'audio/ogg').split(';')[0].trim();
-                        text = await transcribeAudio(audio, mimeType, config);
+                        const transcript = await transcribeAudio(audio, mimeType, config);
+                        if (transcript) text = `${text ? `${text}\n` : ''}Transcription de l’audio : ${transcript}`;
                     } catch (error) {
                         console.error('[Célia transcription] Erreur de lecture audio:', error.message);
                         continue;
@@ -1136,7 +1186,7 @@ export default function setupCeliaAIHandler(celia, config) {
             try {
                 promptPromise ||= readFile(promptPath, 'utf8');
                 const prompt = await promptPromise;
-                const history = histories.get(groupId) || [];
+                const history = await loadConversationHistory(groupId);
                 const ownReference = await ownMessageReference(message, text, history, celia);
                 const messageForModel = triggered
                     ? `${text}${ownReference}`
@@ -1175,7 +1225,7 @@ export default function setupCeliaAIHandler(celia, config) {
                     { role: 'user', parts: [{ text: `${speaker}: ${text}` }] },
                     { role: 'model', parts: [{ text: trimmedAnswer }] },
                 ].slice(-MAX_HISTORY);
-                histories.set(groupId, nextHistory);
+                await saveConversationHistory(groupId, nextHistory);
             } catch (error) {
                 await celia.sendPresenceUpdate('paused', groupId).catch(() => {});
                 console.error('[Célia IA] Erreur de réponse:', error.message);
