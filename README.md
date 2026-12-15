@@ -10,7 +10,8 @@ Bot WhatsApp autonome basé sur Baileys, destiné à la gestion des groupes. Les
 - Les commandes de promotion, retrait des droits admin, exclusion et partage du lien du groupe ne sont exécutées qu'après vérification que l'auteur est administrateur.
 - La lecture automatique des messages de groupe est activée par `AUTO_READ_GROUP_MESSAGES` dans `config.js`.
 - Les messages, images et audios en vue unique sont ignorés.
-- Les réponses alternent entre texte et note vocale Google Gemini TTS. Célia joint souvent un sticker illustré, avec des réponses parfois sans sticker.
+- Les réponses alternent entre texte et note vocale Google Gemini TTS. Environ une réponse sur trois reçoit un sticker de la bibliothèque importée.
+- Les packs de stickers reçus depuis Telegram sont convertis en WebP statiques (les animations deviennent leur première image) et conservés dans `stickers/` (packs initiaux) ou `data/stickers/` (imports ultérieurs). Les imports ultérieurs utilisent `TELEGRAM_BOT_TOKEN` dans `config.js` et sont réservés au propriétaire ou aux admins du groupe.
 - Les notes vocales entrantes sont transcrites pour détecter le prénom « Célia ».
 - Le prompt de personnalité fourni est conservé dans `system/celia-prompt.txt`.
 - Vérification de santé et état des sessions.

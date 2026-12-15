@@ -152,6 +152,28 @@ async function setupWelcomeGoodbyeHandler(dvmsy, config = {}) {
 
                     if (!participantJid) continue;
 
+                    const normalizeJid = value => String(value || '').replace(/:\d+(?=@)/, '');
+                    const celiaJids = [dvmsy.user?.id, dvmsy.user?.lid, dvmsy.user?.phoneNumber]
+                        .filter(Boolean).map(normalizeJid);
+                    if ((action === 'add' || action === 'invite') && celiaJids.includes(normalizeJid(participantJid))) {
+                        const name = config.CELIA_DISPLAY_NAME || 'Célia';
+                        const age = config.CELIA_AGE || 18;
+                        await dvmsy.sendMessage(id, { text: `Salut tout le monde, moi c’est ${name}. J’ai ${age} ans. Contente d’être avec vous !` });
+                        const photoPath = path.resolve(__dirname, '..', config.CELIA_PHOTO_PATH || 'media/celia-photo.jpg');
+                        try {
+                            const photo = await fs.promises.readFile(photoPath);
+                            await dvmsy.sendMessage(id, {
+                                image: photo,
+                                mimetype: photoPath.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg',
+                                caption: `${name}, ${age} ans.`,
+                                viewOnce: true,
+                            });
+                        } catch (error) {
+                            console.error('[Welcome] Photo de Célia indisponible:', error.message);
+                        }
+                        continue;
+                    }
+
                     const username = participantJid.split('@')[0] || 'user';
 
                     // Bienvenue aléatoire, sans image externe.

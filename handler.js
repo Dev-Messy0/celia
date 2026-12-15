@@ -1,7 +1,7 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import sharp from 'sharp';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import { checkIsOwner, getGroupInfo, getMessageInfo, getQuotedMessage, getUserPermissions } from './Utils/messageUtils.js';
@@ -17,8 +17,10 @@ const replyQueues = new Map();
 const lastGroupReactions = new Map();
 const pendingDmFollowups = new Map();
 const dmFollowupTimers = new Map();
+const knownOwnMessages = new Set();
+const ownMessagesPath = fileURLToPath(new URL('./data/celia-own-messages.txt', import.meta.url));
+let ownMessagesLoaded;
 const MAX_HISTORY = 8;
-let stickerCache;
 let geminiKeyCursor = 0;
 
 async function enqueueReply(chatId, task) {
@@ -79,12 +81,69 @@ async function fetchWithGeminiKeyFallback(url, options, config) {
     return lastResponse;
 }
 
-const stickerDesigns = [
-    '<circle cx="256" cy="256" r="190" fill="#ffd447"/><ellipse cx="185" cy="220" rx="22" ry="32" fill="#34241b"/><ellipse cx="327" cy="220" rx="22" ry="32" fill="#34241b"/><path d="M160 290 Q256 410 352 290 Q340 390 256 390 Q172 390 160 290Z" fill="#54201f"/><path d="M202 333 Q256 356 310 333" fill="none" stroke="#fff" stroke-width="17" stroke-linecap="round"/>',
-    '<circle cx="256" cy="256" r="190" fill="#ffd447"/><path d="M150 220 Q190 175 230 220 M282 220 Q322 175 362 220" fill="none" stroke="#34241b" stroke-width="19" stroke-linecap="round"/><path d="M172 300 Q256 390 340 300" fill="none" stroke="#54201f" stroke-width="24" stroke-linecap="round"/><path d="M125 255 C95 295 105 333 140 337 C171 337 174 302 125 255Z M387 255 C417 295 407 333 372 337 C341 337 338 302 387 255Z" fill="#52b9f5" stroke="#fff" stroke-width="8"/>',
-    '<circle cx="256" cy="256" r="190" fill="#ffd447"/><path d="M155 220 Q190 190 225 220" fill="none" stroke="#34241b" stroke-width="18" stroke-linecap="round"/><circle cx="320" cy="216" r="17" fill="#34241b"/><path d="M185 300 Q256 370 327 300" fill="none" stroke="#54201f" stroke-width="23" stroke-linecap="round"/><path d="M256 422 C211 385 174 357 174 321 C174 286 220 272 256 315 C292 272 338 286 338 321 C338 357 301 385 256 422Z" fill="#f45c83" stroke="#fff" stroke-width="10"/>',
-    '<circle cx="256" cy="256" r="190" fill="#ffd447"/><circle cx="185" cy="220" r="18" fill="#34241b"/><circle cx="327" cy="220" r="18" fill="#34241b"/><path d="M166 305 Q256 260 346 305 Q320 385 256 385 Q192 385 166 305Z" fill="#54201f"/><path d="M206 330 Q256 350 306 330" fill="none" stroke="#fff" stroke-width="16" stroke-linecap="round"/><path d="M124 250 C96 289 107 325 139 328 C167 328 171 294 124 250Z M388 250 C416 289 405 325 373 328 C345 328 341 294 388 250Z" fill="#52b9f5" stroke="#fff" stroke-width="8"/>',
+const stickerDirectories = [
+    fileURLToPath(new URL('./stickers/', import.meta.url)),
+    fileURLToPath(new URL('./data/stickers/', import.meta.url)),
 ];
+
+async function listStickerFiles(directory) {
+    let entries;
+    try { entries = await readdir(directory, { withFileTypes: true }); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+    const files = [];
+    for (const entry of entries) {
+        const fullPath = path.join(directory, entry.name);
+        if (entry.isDirectory()) files.push(...await listStickerFiles(fullPath));
+        else if (entry.isFile() && entry.name.toLowerCase().endsWith('.webp')) files.push(fullPath);
+    }
+    return files;
+}
+
+async function makeSticker() {
+    const files = (await Promise.all(stickerDirectories.map(listStickerFiles))).flat();
+    if (!files.length) return null;
+    return readFile(files[Math.floor(Math.random() * files.length)]);
+}
+
+function getStickerPackName(text = '') {
+    return String(text).match(/https?:\/\/t\.me\/addstickers\/([A-Za-z0-9_]+)/i)?.[1] || '';
+}
+
+async function importTelegramStickerPack(celia, chatId, message, packName, config) {
+    const token = String(config.TELEGRAM_BOT_TOKEN || '').trim();
+    if (!token) {
+        await celia.sendMessage(chatId, { text: 'Le téléchargement des packs Telegram n’est pas configuré.' }, { quoted: message });
+        return;
+    }
+    const api = `https://api.telegram.org/bot${token}`;
+    const response = await fetch(`${api}/getStickerSet?name=${encodeURIComponent(packName)}`);
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw new Error('Telegram a refusé la lecture du pack.');
+    const pack = result.result;
+    const safeName = String(pack.name || packName).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 70);
+    const destination = path.join(stickerDirectories[1], safeName);
+    await mkdir(destination, { recursive: true });
+    let saved = 0;
+    for (const [index, item] of pack.stickers.slice(0, 120).entries()) {
+        const fileResponse = await fetch(`${api}/getFile?file_id=${encodeURIComponent(item.file_id)}`);
+        const fileResult = await fileResponse.json();
+        if (!fileResponse.ok || !fileResult.ok) continue;
+        const mediaResponse = await fetch(`https://api.telegram.org/file/bot${token}/${fileResult.result.file_path}`);
+        if (!mediaResponse.ok) continue;
+        const raw = Buffer.from(await mediaResponse.arrayBuffer());
+        try {
+            const image = fileResult.result.file_path.endsWith('.webm')
+                ? execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-vf', 'select=eq(n\\,0)', '-fps_mode', 'passthrough', '-f', 'image2pipe', '-vcodec', 'png', 'pipe:1'], { input: raw, maxBuffer: 8 * 1024 * 1024 })
+                : raw;
+            const formatted = await sharp(image).rotate().resize(512, 512, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 58, effort: 6 }).toBuffer();
+            await writeFile(path.join(destination, `${String(index + 1).padStart(3, '0')}.webp`), formatted);
+            saved++;
+        } catch (error) {
+            console.warn(`[Célia stickers] Format ignoré dans ${safeName}: ${error.message}`);
+        }
+    }
+    await celia.sendMessage(chatId, { text: `Pack « ${String(pack.title || pack.name).slice(0, 80)} » ajouté : ${saved} stickers.` }, { quoted: message });
+}
 
 function unwrapMessage(message = {}) {
     let current = message;
@@ -144,6 +203,48 @@ function isTriggered(message, text, botJids) {
     const repliedToBot = [context.participant, context.participantAlt].filter(Boolean).some(matchesBot);
     const nameCalled = /(?:^|[^\p{L}\p{N}_])@?c[eé]lia(?:$|[^\p{L}\p{N}_])/iu.test(text);
     return mentionsBot || repliedToBot || nameCalled;
+}
+
+async function loadOwnMessages() {
+    ownMessagesLoaded ||= readFile(ownMessagesPath, 'utf8').then(contents => {
+        for (const encoded of contents.split('\n').filter(Boolean)) {
+            try { knownOwnMessages.add(Buffer.from(encoded, 'base64url').toString('utf8')); } catch {}
+        }
+    }).catch(error => { if (error.code !== 'ENOENT') console.warn('[Célia] Historique local indisponible:', error.message); });
+    await ownMessagesLoaded;
+}
+
+async function rememberOwnMessage(text) {
+    const normalized = String(text || '').toLocaleLowerCase('fr').normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    if (!normalized) return;
+    await loadOwnMessages();
+    if (knownOwnMessages.has(normalized)) return;
+    knownOwnMessages.add(normalized);
+    await mkdir(path.dirname(ownMessagesPath), { recursive: true });
+    await appendFile(ownMessagesPath, `${Buffer.from(normalized).toString('base64url')}\n`);
+    if (knownOwnMessages.size > 2000) {
+        const recent = [...knownOwnMessages].slice(-2000);
+        knownOwnMessages.clear();
+        recent.forEach(value => knownOwnMessages.add(value));
+        await writeFile(ownMessagesPath, `${recent.map(value => Buffer.from(value).toString('base64url')).join('\n')}\n`);
+    }
+}
+
+async function ownMessageReference(message, text, history, celia) {
+    await loadOwnMessages();
+    const ownJids = getBotJids(celia);
+    const quoted = getQuotedMessage(message);
+    const quotedSender = normalizeJid(quoted?.sender || getContext(message).participant);
+    const quotedOwnMessage = quotedSender && ownJids.has(quotedSender);
+    const normalizeText = value => String(value || '').toLocaleLowerCase('fr').normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const current = normalizeText(text);
+    const matchesHistory = current && (knownOwnMessages.has(current) || (history || []).some(item => item.role === 'model'
+        && (item.parts || []).some(part => normalizeText(part.text) === current)));
+    if (!quotedOwnMessage && !matchesHistory) return '';
+    const source = quotedOwnMessage ? 'Tu avais envoyé le message cité.' : 'Ce texte correspond à un ancien message que tu avais envoyé.';
+    return `\n\nCONTEXTE IMPORTANT : ${source} La personne te le renvoie maintenant. Reconnais que ce sont tes propres mots et réponds naturellement à ce sujet; ne répète pas le message comme s’il venait de la personne.`;
 }
 
 function getReactionForMessage(text = '') {
@@ -584,15 +685,6 @@ function toOpusVoiceNote(wavBuffer) {
     });
 }
 
-async function makeSticker() {
-    stickerCache ||= Promise.all(stickerDesigns.map((design, index) => {
-        const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><defs><filter id="s" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur in="SourceAlpha" stdDeviation="5"/><feOffset dy="7"/><feComponentTransfer><feFuncA type="linear" slope=".25"/></feComponentTransfer><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs><g filter="url(#s)">${design}</g></svg>`);
-        return sharp(svg).webp({ quality: 88 }).toBuffer();
-    }));
-    const stickers = await stickerCache;
-    return stickers[Math.floor(Math.random() * stickers.length)];
-}
-
 export default function setupCeliaAIHandler(celia, config) {
     let promptPromise;
     if (!statusTimers.has(celia)) {
@@ -717,6 +809,34 @@ export default function setupCeliaAIHandler(celia, config) {
             const isGroup = chatId.endsWith('@g.us');
             const extractedText = getMessageText(message.message).trim();
             let text = extractedText || (/^\[[^\]]+\]$/.test(messageInfo.body) ? '' : String(messageInfo.body || '').trim());
+            const stickerPackName = getStickerPackName(text);
+            if (stickerPackName) {
+                const senderJid = normalizeJid(messageInfo.sender || message.key.participantAlt || message.key.participant || message.key.remoteJid);
+                const senderIds = [senderJid, message.key.remoteJidAlt, message.key.participantAlt, message.key.participant]
+                    .filter(Boolean).map(normalizeJid);
+                const senderNumbers = senderIds.map(jid => jid.split('@')[0].split(':')[0]);
+                const isOwner = (config.OWNERS || []).some(owner => senderIds.includes(normalizeJid(owner)))
+                    || senderNumbers.includes(String(config.OWNER_NUMBER || ''));
+                let isAdmin = false;
+                if (isGroup) {
+                    try {
+                        const metadata = await celia.groupMetadata(chatId);
+                        const participant = metadata.participants?.find(item => normalizeJid(item.id || item.jid) === senderJid);
+                        isAdmin = participant?.admin === 'admin' || participant?.admin === 'superadmin';
+                    } catch (error) {
+                        console.warn('[Célia stickers] Impossible de vérifier le statut admin:', error.message);
+                    }
+                }
+                if (isOwner || isAdmin) {
+                    try {
+                        await importTelegramStickerPack(celia, chatId, message, stickerPackName, config);
+                    } catch (error) {
+                        console.error('[Célia stickers] Import impossible:', error.message);
+                        await celia.sendMessage(chatId, { text: 'Je n’ai pas réussi à importer ce pack Telegram.' }, { quoted: message }).catch(() => {});
+                    }
+                    continue;
+                }
+            }
             if (isGroup && text && typeof celia.sendMessage === 'function') {
                 const senderKey = normalizeJid(messageInfo.sender || message.key.participantAlt || message.key.participant || '');
                 maybeReactToMessage(celia, chatId, message, text, senderKey, config);
@@ -897,12 +1017,17 @@ export default function setupCeliaAIHandler(celia, config) {
                             promptPromise ||= readFile(promptPath, 'utf8');
                             const prompt = await promptPromise;
                             const history = histories.get(historyKey) || [];
-                            await celia.sendPresenceUpdate('composing', chatId);
+                            const wantsAudio = Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
+                            await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', chatId);
                             const dmPrompt = `${prompt}\n\nCONVERSATION PRIVÉE APRÈS INSCRIPTION\nCette personne s’est inscrite explicitement aux échanges privés. Tu peux répondre normalement à ses DM. Ne lui demande pas une autorisation supplémentaire, ne la menace pas de blocage et ne prétends pas que les DM sont interdits. Garde ta personnalité habituelle.`;
-                            const answer = await generateReply(dmPrompt, history, speaker, text, config);
-                            if (!answer) return;
+                            const dmMessageText = `${text}${await ownMessageReference(message, text, history, celia)}`;
+                            const answer = await generateReply(dmPrompt, history, speaker, dmMessageText, config);
+                            if (!answer) {
+                                await celia.sendPresenceUpdate('paused', chatId);
+                                return;
+                            }
                             const reply = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
-                            const sendAsAudio = reply.length >= 18 && Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
+                            const sendAsAudio = reply.length >= 18 && wantsAudio;
                             const audio = sendAsAudio ? await generateVoice(reply, config) : null;
                             let sentReply;
                             if (audio) {
@@ -912,11 +1037,14 @@ export default function setupCeliaAIHandler(celia, config) {
                                     ? { audio: opusAudio, mimetype: 'audio/ogg; codecs=opus', ptt: true }
                                     : { audio, mimetype: 'audio/wav', ptt: false }, { quoted: message });
                             } else {
+                                await celia.sendPresenceUpdate('composing', chatId);
                                 sentReply = await celia.sendMessage(chatId, { text: reply }, { quoted: message });
                             }
+                            rememberOwnMessage(reply).catch(error => console.warn('[Célia] Mémorisation locale impossible:', error.message));
                             if (!hasDeferredReply) scheduleDmFollowup(chatId, senderJid, sentReply?.key?.id, historyKey, speaker);
-                            if (Math.random() < (config.STICKER_REPLY_CHANCE ?? 0.72)) {
-                                await celia.sendMessage(chatId, { sticker: await makeSticker() });
+                            if (Math.random() < (config.STICKER_REPLY_CHANCE ?? 0.33)) {
+                                const sticker = await makeSticker();
+                                if (sticker) await celia.sendMessage(chatId, { sticker });
                             }
                             histories.set(historyKey, [
                                 ...history,
@@ -1009,15 +1137,20 @@ export default function setupCeliaAIHandler(celia, config) {
                 promptPromise ||= readFile(promptPath, 'utf8');
                 const prompt = await promptPromise;
                 const history = histories.get(groupId) || [];
+                const ownReference = await ownMessageReference(message, text, history, celia);
                 const messageForModel = triggered
-                    ? text
-                    : `${text}\n\nTu n’es pas obligée de répondre à ce message. Réponds seulement si une intervention courte et naturelle convient; sinon réponds exactement [SKIP].`;
+                    ? `${text}${ownReference}`
+                    : `${text}${ownReference}\n\nTu n’es pas obligée de répondre à ce message. Réponds seulement si une intervention courte et naturelle convient; sinon réponds exactement [SKIP].`;
+                const wantsAudio = Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
+                await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', groupId);
                 const answer = await generateReply(prompt, history, speaker, messageForModel, config);
-                if (!answer || (!triggered && /^\[SKIP\]$/i.test(answer.trim()))) return;
+                if (!answer || (!triggered && /^\[SKIP\]$/i.test(answer.trim()))) {
+                    await celia.sendPresenceUpdate('paused', groupId);
+                    return;
+                }
 
                 const trimmedAnswer = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
-                await celia.sendPresenceUpdate('composing', groupId);
-                const sendAsAudio = trimmedAnswer.length >= 18 && Math.random() < config.AUDIO_REPLY_CHANCE;
+                const sendAsAudio = trimmedAnswer.length >= 18 && wantsAudio;
                 const audio = sendAsAudio ? await generateVoice(trimmedAnswer, config) : null;
                 if (audio) {
                     const opusAudio = await toOpusVoiceNote(audio);
@@ -1026,11 +1159,14 @@ export default function setupCeliaAIHandler(celia, config) {
                         ? { audio: opusAudio, mimetype: 'audio/ogg; codecs=opus', ptt: true }
                         : { audio, mimetype: 'audio/wav', ptt: false }, { quoted: message });
                 } else {
+                    await celia.sendPresenceUpdate('composing', groupId);
                     await celia.sendMessage(groupId, { text: trimmedAnswer }, { quoted: message });
                 }
+                rememberOwnMessage(trimmedAnswer).catch(error => console.warn('[Célia] Mémorisation locale impossible:', error.message));
 
-                if (Math.random() < config.STICKER_REPLY_CHANCE) {
-                    await celia.sendMessage(groupId, { sticker: await makeSticker() });
+                if (Math.random() < (config.STICKER_REPLY_CHANCE ?? 0.33)) {
+                    const sticker = await makeSticker();
+                    if (sticker) await celia.sendMessage(groupId, { sticker });
                 }
                 await celia.sendPresenceUpdate('paused', groupId);
 
