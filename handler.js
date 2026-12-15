@@ -173,6 +173,26 @@ function unwrapMessage(message = {}) {
     return current;
 }
 
+async function downloadIncomingAudio(celia, message) {
+    const content = unwrapMessage(message.message);
+    const audioMessage = content.audioMessage;
+    if (!audioMessage) return null;
+    // Pass the unwrapped message to Baileys. WhatsApp frequently wraps voice
+    // notes in ephemeral/view-once containers, which otherwise fail to decrypt.
+    return downloadMediaMessage({ ...message, message: content }, 'buffer', {}, {
+        logger: console,
+        reuploadRequest: celia.updateMediaMessage,
+    });
+}
+
+function getAudioFileLength(audioMessage) {
+    const length = audioMessage?.fileLength;
+    if (typeof length === 'number') return length;
+    if (typeof length?.toNumber === 'function') return length.toNumber();
+    const parsed = Number(length);
+    return Number.isFinite(parsed) ? parsed : 0;
+}
+
 function getMessageText(message) {
     const content = unwrapMessage(message);
     return content.conversation
@@ -579,7 +599,7 @@ async function generateReply(prompt, history, speaker, messageText, config) {
 
 async function transcribeAudio(audio, mimeType, config) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30000);
+    const timeout = setTimeout(() => controller.abort(), config.AUDIO_TRANSCRIBE_TIMEOUT_MS || 60000);
     try {
         const response = await fetchWithGeminiKeyFallback(
             `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.GEMINI_TRANSCRIBE_MODEL || config.GEMINI_MODEL)}:generateContent`, {
@@ -595,7 +615,8 @@ async function transcribeAudio(audio, mimeType, config) {
             signal: controller.signal,
         }, config);
         if (!response.ok) {
-            console.error(`[Célia transcription] Gemini HTTP ${response.status}`);
+            const detail = (await response.text()).slice(0, 500);
+            console.error(`[Célia transcription] Gemini HTTP ${response.status}: ${detail}`);
             return '';
         }
         const result = await response.json();
@@ -1140,18 +1161,20 @@ export default function setupCeliaAIHandler(celia, config) {
                     const dmImage = dmContent.imageMessage;
                     const dmSticker = dmContent.stickerMessage;
                     if (dmAudio && hasGeminiApiKey(config)) {
-                        const fileLength = Number(dmAudio.fileLength || 0);
-                        if (fileLength <= 15 * 1024 * 1024) {
+                        const fileLength = getAudioFileLength(dmAudio);
+                        if (!fileLength || fileLength <= (config.MAX_AUDIO_INPUT_BYTES || 15 * 1024 * 1024)) {
                             try {
-                                const audio = await downloadMediaMessage(message, 'buffer', {}, {
-                                    logger: console,
-                                    reuploadRequest: celia.updateMediaMessage,
-                                });
-                                const transcript = await transcribeAudio(audio, String(dmAudio.mimetype || 'audio/ogg').split(';')[0].trim(), config);
+                                const audio = await downloadIncomingAudio(celia, message);
+                                if (!audio?.length) throw new Error('Le média audio téléchargé est vide.');
+                                if (audio.length > (config.MAX_AUDIO_INPUT_BYTES || 15 * 1024 * 1024)) throw new Error('Audio trop volumineux.');
+                                const mimeType = String(dmAudio.mimetype || 'audio/ogg').split(';')[0].trim().toLowerCase();
+                                const transcript = await transcribeAudio(audio, mimeType, config);
                                 if (transcript) text = `${text ? `${text}\n` : ''}Transcription de l’audio : ${transcript}`;
                             } catch (error) {
                                 console.error('[Célia DM] Transcription audio impossible:', error.message);
                             }
+                        } else {
+                            text = `${text ? `${text}\n` : ''}[La note vocale est trop volumineuse pour être écoutée.]`;
                         }
                     }
                     const hasDeferredReply = hasBusyCommitment(text);
@@ -1331,19 +1354,23 @@ export default function setupCeliaAIHandler(celia, config) {
             {
                 const audioMessage = unwrapMessage(message.message).audioMessage;
                 if (audioMessage && hasGeminiApiKey(config)) {
-                    const fileLength = Number(audioMessage.fileLength || 0);
-                    if (fileLength > 15 * 1024 * 1024) continue;
+                    const fileLength = getAudioFileLength(audioMessage);
+                    if (fileLength > (config.MAX_AUDIO_INPUT_BYTES || 15 * 1024 * 1024)) {
+                        text = `${text ? `${text}\n` : ''}[La note vocale est trop volumineuse pour être écoutée.]`;
+                    } else {
                     try {
-                        const audio = await downloadMediaMessage(message, 'buffer', {}, {
-                            logger: console,
-                            reuploadRequest: celia.updateMediaMessage,
-                        });
-                        const mimeType = String(audioMessage.mimetype || 'audio/ogg').split(';')[0].trim();
+                        const audio = await downloadIncomingAudio(celia, message);
+                        if (!audio?.length) throw new Error('Le média audio téléchargé est vide.');
+                        if (audio.length > (config.MAX_AUDIO_INPUT_BYTES || 15 * 1024 * 1024)) throw new Error('Audio trop volumineux.');
+                        const mimeType = String(audioMessage.mimetype || 'audio/ogg').split(';')[0].trim().toLowerCase();
                         const transcript = await transcribeAudio(audio, mimeType, config);
-                        if (transcript) text = `${text ? `${text}\n` : ''}Transcription de l’audio : ${transcript}`;
+                        text = transcript
+                            ? `${text ? `${text}\n` : ''}Transcription de l’audio : ${transcript}`
+                            : '[Je n’ai pas réussi à comprendre cette note vocale.]';
                     } catch (error) {
                         console.error('[Célia transcription] Erreur de lecture audio:', error.message);
-                        continue;
+                        text = '[Je n’ai pas réussi à écouter cette note vocale.]';
+                    }
                     }
                 }
             }
