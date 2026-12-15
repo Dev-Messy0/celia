@@ -2,7 +2,7 @@ name: Deploy Célia to VPS
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -15,50 +15,88 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      SSHPASS: ${{ secrets.VPS_PASSWORD }}
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Validate SSH configuration
-        env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
-          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      - name: Install SSH deployment tools
         run: |
-          set -euo pipefail
-          for name in VPS_HOST VPS_USER VPS_SSH_PRIVATE_KEY VPS_KNOWN_HOSTS; do
-            if [ -z "${!name}" ]; then
-              echo "Missing required GitHub Actions secret: $name" >&2
-              exit 1
-            fi
-          done
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$VPS_SSH_PRIVATE_KEY" > ~/.ssh/celia_deploy_key
-          chmod 600 ~/.ssh/celia_deploy_key
-          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-          cat >> ~/.ssh/config <<EOF
-          Host celia-vps
-            HostName $VPS_HOST
-            User $VPS_USER
-            Port ${{ secrets.VPS_SSH_PORT || '22' }}
-            IdentityFile ~/.ssh/celia_deploy_key
-            IdentitiesOnly yes
-            BatchMode yes
-            StrictHostKeyChecking yes
-          EOF
+          sudo apt-get update
+          sudo apt-get install -y rsync sshpass
 
-      - name: Copy application and restart service
+      - name: Validate VPS access
         run: |
-          set -euo pipefail
-          tar -czf - \
-            --exclude='./.git' \
-            --exclude='./.github' \
-            --exclude='./node_modules' \
-            --exclude='./accounts' \
-            --exclude='./data' \
-            --exclude='./.env' \
-            --exclude='./.env.*' \
-            --exclude='./*.log' \
-            . | ssh celia-vps 'sudo mkdir -p /opt/celia && sudo tar -xzf - --no-same-owner -C /opt/celia && cd /opt/celia && npm ci --omit=dev && sudo systemctl restart celia && sudo systemctl is-active --quiet celia'
+          test -n "$VPS_HOST" && test -n "$VPS_USER" && test -n "$SSHPASS" || {
+            echo '::error::Configure VPS_HOST, VPS_USER and VPS_PASSWORD in repository Actions secrets.'
+            exit 1
+          }
+
+      - name: Prepare isolated Célia service
+        run: |
+          sshpass -e ssh -o StrictHostKeyChecking=no "$VPS_USER@$VPS_HOST" <<'REMOTE'
+          set -Eeuo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+
+          if ! command -v node >/dev/null 2>&1 || ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)'; then
+            apt-get update
+            apt-get install -y ca-certificates curl gnupg
+            install -d -m 0755 /etc/apt/keyrings
+            curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+            chmod a+r /etc/apt/keyrings/nodesource.gpg
+            echo 'deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_20.x nodistro main' >/etc/apt/sources.list.d/nodesource.list
+            apt-get update
+            apt-get install -y nodejs
+          fi
+
+          if ! command -v pm2 >/dev/null 2>&1; then npm install -g pm2; fi
+          if ! id -u mobile-store >/dev/null 2>&1; then
+            useradd --system --home-dir /opt/mobile-store --create-home --shell /usr/sbin/nologin mobile-store
+          fi
+          install -d -o mobile-store -g mobile-store /opt/celia/accounts /opt/celia/data
+          REMOTE
+
+      - name: Sync Célia files, preserving WhatsApp sessions
+        run: |
+          sshpass -e rsync -az --delete \
+            --exclude='/accounts/' \
+            --exclude='/data/' \
+            --exclude='/node_modules/' \
+            --exclude='/.git/' \
+            --exclude='/.github/' \
+            --exclude='/.env' \
+            --exclude='/.env.*' \
+            --exclude='*.log' \
+            -e 'ssh -o StrictHostKeyChecking=no' \
+            ./ "$VPS_USER@$VPS_HOST:/opt/celia/"
+
+      - name: Install dependencies and restart Célia
+        run: |
+          sshpass -e ssh -o StrictHostKeyChecking=no "$VPS_USER@$VPS_HOST" <<'REMOTE'
+          set -Eeuo pipefail
+
+          chown -R mobile-store:mobile-store /opt/celia
+          runuser -u mobile-store -- env \
+            HOME=/opt/celia \
+            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            npm --prefix /opt/celia ci --omit=dev --no-audit --no-fund
+
+          if ! systemctl is-enabled --quiet pm2-root.service; then
+            pm2 startup systemd
+          fi
+          pm2 startOrReload /opt/celia/ecosystem.config.cjs --update-env
+          pm2 save
+          systemctl enable pm2-root.service
+          systemctl start pm2-root.service || systemctl restart pm2-root.service
+
+          for attempt in $(seq 1 20); do
+            if curl --fail --silent http://127.0.0.1:3777/health >/dev/null; then break; fi
+            sleep 2
+          done
+          curl --fail --silent --show-error http://127.0.0.1:3777/health
+          pm2 status
+          REMOTE

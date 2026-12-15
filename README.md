@@ -28,6 +28,6 @@ Les données de connexion WhatsApp et les fichiers d’état restent locaux et s
 
 ## Déploiement VPS
 
-Le workflow `.github/workflows/deploy-vps.yml` déploie automatiquement chaque push sur `main` dans `/opt/celia`, puis redémarre le service systemd `celia`. Le VPS doit déjà avoir Node.js/npm, le service systemd `celia` configuré et le compte SSH autorisé à exécuter `sudo mkdir`, `sudo tar` et `sudo systemctl` sans interaction.
+Le workflow `.github/workflows/deploy-vps.yml` reprend les secrets `VPS_HOST`, `VPS_USER` et `VPS_PASSWORD` déjà utilisés par Mobile Store. Il déploie sur le même VPS dans `/opt/celia`, lance Célia avec PM2 sous le compte système `mobile-store` et vérifie `/health` sur le port `3777`. Le workflow installe Node.js 20 et PM2 si nécessaire.
 
-Dans **Settings → Secrets and variables → Actions**, configure les secrets `VPS_HOST`, `VPS_USER`, `VPS_SSH_PRIVATE_KEY` et `VPS_KNOWN_HOSTS` (entrée d’hôte connue vérifiée, incluant le port utilisé). `VPS_SSH_PORT` est facultatif et vaut `22` par défaut. Le déploiement conserve les dossiers `accounts/` et `data/` présents sur le serveur.
+Chaque push sur `main` ou `master` déclenche le déploiement. Les dossiers `accounts/` et `data/` sur le VPS sont exclus de la synchronisation afin de conserver les sessions WhatsApp et les données locales.
