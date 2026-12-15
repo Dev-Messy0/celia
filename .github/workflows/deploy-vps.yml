@@ -1,0 +1,64 @@
+name: Deploy Célia to VPS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: celia-vps-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate SSH configuration
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          for name in VPS_HOST VPS_USER VPS_SSH_PRIVATE_KEY VPS_KNOWN_HOSTS; do
+            if [ -z "${!name}" ]; then
+              echo "Missing required GitHub Actions secret: $name" >&2
+              exit 1
+            fi
+          done
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$VPS_SSH_PRIVATE_KEY" > ~/.ssh/celia_deploy_key
+          chmod 600 ~/.ssh/celia_deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          cat >> ~/.ssh/config <<EOF
+          Host celia-vps
+            HostName $VPS_HOST
+            User $VPS_USER
+            Port ${{ secrets.VPS_SSH_PORT || '22' }}
+            IdentityFile ~/.ssh/celia_deploy_key
+            IdentitiesOnly yes
+            BatchMode yes
+            StrictHostKeyChecking yes
+          EOF
+
+      - name: Copy application and restart service
+        run: |
+          set -euo pipefail
+          tar -czf - \
+            --exclude='./.git' \
+            --exclude='./.github' \
+            --exclude='./node_modules' \
+            --exclude='./accounts' \
+            --exclude='./data' \
+            --exclude='./.env' \
+            --exclude='./.env.*' \
+            --exclude='./*.log' \
+            . | ssh celia-vps 'sudo mkdir -p /opt/celia && sudo tar -xzf - --no-same-owner -C /opt/celia && cd /opt/celia && npm ci --omit=dev && sudo systemctl restart celia && sudo systemctl is-active --quiet celia'

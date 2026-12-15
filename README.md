@@ -22,6 +22,12 @@ Le prompt définit le style et les limites de Célia. L'IA de groupe et ses fonc
 1. Installer les dépendances avec `npm ci`.
 2. Renseigner les paramètres directement dans `config.js`.
 3. Lancer avec `npm start`.
-4. Ouvrir `/`, saisir le jeton admin des logs, puis choisir Code de liaison ou QR code.
+4. Ouvrir `/`, saisir le mot de passe admin, puis choisir Code de liaison ou QR code.
 
 Les données de connexion WhatsApp et les fichiers d’état restent locaux et sont ignorés par Git.
+
+## Déploiement VPS
+
+Le workflow `.github/workflows/deploy-vps.yml` déploie automatiquement chaque push sur `main` dans `/opt/celia`, puis redémarre le service systemd `celia`. Le VPS doit déjà avoir Node.js/npm, le service systemd `celia` configuré et le compte SSH autorisé à exécuter `sudo mkdir`, `sudo tar` et `sudo systemctl` sans interaction.
+
+Dans **Settings → Secrets and variables → Actions**, configure les secrets `VPS_HOST`, `VPS_USER`, `VPS_SSH_PRIVATE_KEY` et `VPS_KNOWN_HOSTS` (entrée d’hôte connue vérifiée, incluant le port utilisé). `VPS_SSH_PORT` est facultatif et vaut `22` par défaut. Le déploiement conserve les dossiers `accounts/` et `data/` présents sur le serveur.
