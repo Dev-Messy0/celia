@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import sharp from 'sharp';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
+import { checkIsOwner, getGroupInfo, getUserPermissions } from './Utils/messageUtils.js';
 
 const promptPath = fileURLToPath(new URL('./system/celia-prompt.txt', import.meta.url));
 const histories = new Map();
@@ -203,17 +204,18 @@ async function handleAdminIntent(sock, message, text, botJid) {
     if (!action) return false;
     const groupId = message.key.remoteJid;
     const sender = normalizeJid(message.key.participant || '');
-    const metadata = await sock.groupMetadata(groupId);
-    const senderAlt = normalizeJid(message.key.participantAlt || '');
-    const participant = (metadata.participants || []).find(item => {
-        const ids = [item.id, item.jid, item.phoneNumber].filter(Boolean).map(normalizeJid);
-        return ids.includes(sender) || (senderAlt && ids.includes(senderAlt));
-    });
-    if (!participant || !['admin', 'superadmin'].includes(participant.admin)) {
+    const groupInfo = await getGroupInfo(message, sock);
+    const isOwner = checkIsOwner(sender, sender.split('@')[0], message, sock);
+    const permissions = getUserPermissions(sender, isOwner, Boolean(groupInfo.isAdmin));
+    if (!permissions.canUseAdminCommands) {
         await sock.sendMessage(groupId, {
             text: "t'es pas admin toi 😌 j'écoute que les admins pour ça",
             ...(sender ? { mentions: [sender] } : {}),
         }, { quoted: message });
+        return true;
+    }
+    if (!groupInfo.isBotAdmin) {
+        await sock.sendMessage(groupId, { text: 'Il faut me mettre administratrice pour que je puisse gérer le groupe.' }, { quoted: message });
         return true;
     }
 
