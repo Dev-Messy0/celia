@@ -27,6 +27,8 @@ const config = {
   DAILY_STATUS_HOUR: 10,
   DAILY_STATUS_TIME_ZONE: "Africa/Libreville",
   CELIA_PHOTO_PATH: "media/celia-photo.jpg",
+  CELIA_PHOTOS_DIR: "media/celia-photos",
+  CELIA_VIDEO_PATH: "media/celia-video.mp4",
   CELIA_DISPLAY_NAME: "Célia",
   CELIA_AGE: 18,
   GROUP_REACTION_CHANCE: 0.16,

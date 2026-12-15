@@ -488,8 +488,37 @@ function isUnregistrationMessage(text) {
 }
 
 function isCeliaPhotoRequest(text) {
-    return /\b(?:envoie(?:-moi|\s+)?|montre(?:-moi|\s+)?|partage(?:-moi|\s+)?|balance(?:-moi|\s+)?)\b[\s\S]{0,50}\b(?:photo|image|selfie)\b/i.test(text)
-        || /\b(?:peux|pourrais)-tu\s+m['’]envoyer\b[\s\S]{0,40}\b(?:photo|image|selfie)\b/i.test(text);
+    return /\b(?:envoie(?:-moi|\s+)?|montre(?:-moi|\s+)?|partage(?:-moi|\s+)?|balance(?:-moi|\s+)?|envoi(?:e)?\s+de)\b[\s\S]{0,70}\b(?:photo(?:s)?|image(?:s)?|selfie(?:s)?)\b/i.test(text)
+        || /\b(?:peux|pourrais)-tu\s+m['’]envoyer\b[\s\S]{0,50}\b(?:photo(?:s)?|image(?:s)?|selfie(?:s)?)\b/i.test(text)
+        || /\b(?:ta|tes|une|plusieurs|toutes?\s+les)\s+(?:photo(?:s)?|image(?:s)?|selfie(?:s)?)\b/i.test(text);
+}
+
+function isCeliaVideoRequest(text) {
+    return /\b(?:envoie|montre|partage|balance|envoi)\b[\s\S]{0,60}\b(?:vid[eé]o|clip)\b/i.test(text)
+        || /\b(?:ta|une)\s+vid[eé]o\b/i.test(text);
+}
+
+function isMultipleCeliaPhotosRequest(text) {
+    return /\b(?:plusieurs|toutes?(?:\s+les)?|quelques|des|tes|photos|images|selfies)\b/i.test(text)
+        || /\b(?:2|3|4|5|plusieurs)\s+(?:photo|image|selfie)/i.test(text);
+}
+
+async function getCeliaPhotos(config) {
+    const baseDir = path.dirname(fileURLToPath(import.meta.url));
+    const configured = Array.isArray(config.CELIA_PHOTO_PATHS) && config.CELIA_PHOTO_PATHS.length
+        ? config.CELIA_PHOTO_PATHS
+        : [config.CELIA_PHOTO_PATH || 'media/celia-photo.jpg'];
+    const photosDir = path.resolve(baseDir, config.CELIA_PHOTOS_DIR || 'media/celia-photos');
+    let extraPhotos = [];
+    try {
+        extraPhotos = (await readdir(photosDir, { withFileTypes: true }))
+            .filter(entry => entry.isFile() && /\.(?:jpe?g|png|webp)$/i.test(entry.name))
+            .map(entry => path.join(photosDir, entry.name))
+            .sort((a, b) => a.localeCompare(b));
+    } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+    }
+    return [...new Set([...configured.map(file => path.resolve(baseDir, file)), ...extraPhotos])];
 }
 
 function hasBusyCommitment(text) {
@@ -1150,21 +1179,43 @@ export default function setupCeliaAIHandler(celia, config) {
                     }
                     if ((dmImage || dmSticker)
                         && Math.random() >= (config.DM_IMAGE_COMMENT_CHANCE ?? 0.68)) continue;
-                    if (isCeliaPhotoRequest(text)) {
-                        const photoPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), config.CELIA_PHOTO_PATH || 'media/celia-photo.jpg');
+                    if (isCeliaVideoRequest(text)) {
+                        const videoPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), config.CELIA_VIDEO_PATH || 'media/celia-video.mp4');
                         try {
-                            const photo = await readFile(photoPath);
-                            const extension = path.extname(photoPath).toLowerCase();
-                            const mimetype = extension === '.png' ? 'image/png' : extension === '.webp' ? 'image/webp' : 'image/jpeg';
-                            await celia.sendMessage(chatId, {
-                                image: photo,
-                                mimetype,
-                                caption: `${config.CELIA_DISPLAY_NAME || 'Célia'}, ${config.CELIA_AGE || 18} ans.`,
-                                viewOnce: true,
-                            }, { quoted: message });
+                            const video = await readFile(videoPath);
+                            const extension = path.extname(videoPath).toLowerCase();
+                            const mimetype = extension === '.webm' ? 'video/webm' : extension === '.mov' ? 'video/quicktime' : 'video/mp4';
+                            await celia.sendMessage(chatId, { video, mimetype, caption: config.CELIA_DISPLAY_NAME || 'Célia' }, { quoted: message });
                         } catch (error) {
-                            if (error.code !== 'ENOENT') console.error('[Célia DM] Envoi de la photo impossible:', error.message);
-                            await celia.sendMessage(chatId, { text: 'Ma photo n’est pas encore configurée ici.' }, { quoted: message });
+                            if (error.code !== 'ENOENT') console.error('[Célia DM] Envoi de la vidéo impossible:', error.message);
+                            await celia.sendMessage(chatId, { text: 'Je n’ai pas encore de vidéo configurée.' }, { quoted: message });
+                        }
+                        continue;
+                    }
+                    if (isCeliaPhotoRequest(text)) {
+                        try {
+                            const photoPaths = await getCeliaPhotos(config);
+                            const selectedPaths = isMultipleCeliaPhotosRequest(text) ? photoPaths : photoPaths.slice(0, 1);
+                            let sent = 0;
+                            for (const photoPath of selectedPaths) {
+                                try {
+                                    const photo = await readFile(photoPath);
+                                    const extension = path.extname(photoPath).toLowerCase();
+                                    const mimetype = extension === '.png' ? 'image/png' : extension === '.webp' ? 'image/webp' : 'image/jpeg';
+                                    await celia.sendMessage(chatId, {
+                                        image: photo,
+                                        mimetype,
+                                        ...(sent === 0 ? { caption: `${config.CELIA_DISPLAY_NAME || 'Célia'}, ${config.CELIA_AGE || 18} ans.` } : {}),
+                                    }, sent === 0 ? { quoted: message } : {});
+                                    sent++;
+                                } catch (error) {
+                                    if (error.code !== 'ENOENT') throw error;
+                                }
+                            }
+                            if (!sent) await celia.sendMessage(chatId, { text: 'Mes photos ne sont pas encore configurées ici.' }, { quoted: message });
+                        } catch (error) {
+                            console.error('[Célia DM] Envoi des photos impossible:', error.message);
+                            await celia.sendMessage(chatId, { text: 'Je n’ai pas réussi à envoyer mes photos.' }, { quoted: message });
                         }
                         continue;
                     }
