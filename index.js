@@ -23,7 +23,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const port = process.env.PORT || 3777;
+const port = config.PORT;
 const sessionsDir = path.join(__dirname, 'accounts');
 
 app.use(express.json({ limit: '10mb' }));
@@ -198,7 +198,7 @@ async function startCeliaBot(phoneNumber, isPairing = false) {
 
 
             setupGroupHandlers(celia, config);
-            setupCeliaAIHandler(celia);
+            setupCeliaAIHandler(celia, config);
 
         }
     });
@@ -257,7 +257,7 @@ process.on('SIGINT', () => {
     process.exit(0);
 });
 
-app.listen(port, process.env.HOST || '127.0.0.1', async () => {
+app.listen(port, config.HOST, async () => {
     console.log(`🌐 Serveur démarré sur le port ${port}`);
     await loadActiveSessions();
     await restoreSessions();

@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import sharp from 'sharp';
+import { downloadMediaMessage } from '@whiskeysockets/baileys';
 
 const promptPath = fileURLToPath(new URL('./system/celia-prompt.txt', import.meta.url));
 const histories = new Map();
@@ -10,10 +11,6 @@ const lastResponses = new Map();
 const seenMessages = new Set();
 const MAX_HISTORY = 8;
 const GROUP_COOLDOWN_MS = 2500;
-const TTS_MODEL = process.env.CELIA_TTS_MODEL || 'gemini-3.8-flash-tts';
-const TTS_VOICE = process.env.CELIA_TTS_VOICE || 'Leda';
-const AUDIO_REPLY_CHANCE = 0.32;
-const STICKER_REPLY_CHANCE = 0.72;
 let stickerCache;
 
 const stickerDesigns = [
@@ -63,14 +60,14 @@ function isTriggered(message, text, botJid) {
     return mentionsBot || repliedToBot || /\bc[eé]lia\b/i.test(text);
 }
 
-async function generateReply(prompt, history, speaker, messageText) {
-    const apiKey = process.env.CELIA_GEMINI_API_KEY;
+async function generateReply(prompt, history, speaker, messageText, config) {
+    const apiKey = config.GEMINI_API_KEY;
     if (!apiKey) {
         console.warn('[Célia IA] CELIA_GEMINI_API_KEY manquante.');
         return null;
     }
 
-    const model = process.env.CELIA_GEMINI_MODEL || 'gemini-2.5-flash';
+    const model = config.GEMINI_MODEL;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 30000);
     try {
@@ -107,8 +104,41 @@ async function generateReply(prompt, history, speaker, messageText) {
     }
 }
 
-async function generateVoice(text) {
-    const apiKey = process.env.CELIA_GEMINI_API_KEY;
+async function transcribeAudio(audio, mimeType, config) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30000);
+    try {
+        const response = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                'x-goog-api-key': config.GEMINI_API_KEY,
+            },
+            body: JSON.stringify({
+                model: config.GEMINI_TRANSCRIBE_MODEL,
+                input: [
+                    { type: 'text', text: 'Transcris exactement les paroles de cet audio. Réponds uniquement avec la transcription, sans commentaire.' },
+                    { type: 'audio', data: audio.toString('base64'), mime_type: mimeType },
+                ],
+            }),
+            signal: controller.signal,
+        });
+        if (!response.ok) {
+            console.error(`[Célia transcription] Gemini HTTP ${response.status}`);
+            return '';
+        }
+        const result = await response.json();
+        return (result.output_text || result.steps?.flatMap(step => step.content || [])
+            .filter(item => item.type === 'text')
+            .map(item => item.text || '')
+            .join(' ') || '').trim();
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+async function generateVoice(text, config) {
+    const apiKey = config.GEMINI_API_KEY;
     if (!apiKey) return null;
 
     const controller = new AbortController();
@@ -121,7 +151,7 @@ async function generateVoice(text) {
                 'x-goog-api-key': apiKey,
             },
             body: JSON.stringify({
-                model: TTS_MODEL,
+                model: config.GEMINI_TTS_MODEL,
                 input: [{
                     type: 'user_input',
                     content: [{
@@ -134,7 +164,7 @@ async function generateVoice(text) {
                     }],
                 }],
                 response_format: { type: 'audio' },
-                generation_config: { speech_config: [{ voice: TTS_VOICE }] },
+                generation_config: { speech_config: [{ voice: config.GEMINI_TTS_VOICE }] },
             }),
             signal: controller.signal,
         });
@@ -179,7 +209,7 @@ async function makeSticker() {
     return stickers[Math.floor(Math.random() * stickers.length)];
 }
 
-export default function setupCeliaAIHandler(sock) {
+export default function setupCeliaAIHandler(sock, config) {
     let promptPromise;
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return;
@@ -191,8 +221,25 @@ export default function setupCeliaAIHandler(sock) {
             seenMessages.add(messageId);
             if (seenMessages.size > 5000) seenMessages.clear();
 
-            const text = getMessageText(message.message);
-            if (!text.trim()) continue;
+            let text = getMessageText(message.message).trim();
+            if (!text) {
+                const audioMessage = unwrapMessage(message.message).audioMessage;
+                if (!audioMessage || !config.GEMINI_API_KEY) continue;
+                const fileLength = Number(audioMessage.fileLength || 0);
+                if (fileLength > 15 * 1024 * 1024) continue;
+                try {
+                    const audio = await downloadMediaMessage(message, 'buffer', {}, {
+                        logger: console,
+                        reuploadRequest: sock.updateMediaMessage,
+                    });
+                    const mimeType = String(audioMessage.mimetype || 'audio/ogg').split(';')[0].trim();
+                    text = await transcribeAudio(audio, mimeType, config);
+                } catch (error) {
+                    console.error('[Célia transcription] Erreur de lecture audio:', error.message);
+                    continue;
+                }
+            }
+            if (!text) continue;
             const botJid = sock.user?.id;
             if (!botJid || !isTriggered(message, text, botJid)) continue;
 
@@ -205,13 +252,13 @@ export default function setupCeliaAIHandler(sock) {
                 const prompt = await promptPromise;
                 const history = histories.get(groupId) || [];
                 const speaker = message.pushName || message.key.participant?.split('@')[0] || 'Membre';
-                const answer = await generateReply(prompt, history, speaker, text);
+                const answer = await generateReply(prompt, history, speaker, text, config);
                 if (!answer) continue;
 
                 const trimmedAnswer = answer.slice(0, 1800);
                 await sock.sendPresenceUpdate('composing', groupId);
-                const sendAsAudio = trimmedAnswer.length >= 18 && Math.random() < AUDIO_REPLY_CHANCE;
-                const audio = sendAsAudio ? await generateVoice(trimmedAnswer) : null;
+                const sendAsAudio = trimmedAnswer.length >= 18 && Math.random() < config.AUDIO_REPLY_CHANCE;
+                const audio = sendAsAudio ? await generateVoice(trimmedAnswer, config) : null;
                 if (audio) {
                     const opusAudio = await toOpusVoiceNote(audio);
                     await sock.sendPresenceUpdate('recording', groupId);
@@ -222,7 +269,7 @@ export default function setupCeliaAIHandler(sock) {
                     await sock.sendMessage(groupId, { text: trimmedAnswer }, { quoted: message });
                 }
 
-                if (Math.random() < STICKER_REPLY_CHANCE) {
+                if (Math.random() < config.STICKER_REPLY_CHANCE) {
                     await sock.sendMessage(groupId, { sticker: await makeSticker() }, { quoted: message });
                 }
                 await sock.sendPresenceUpdate('paused', groupId);
