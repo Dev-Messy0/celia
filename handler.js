@@ -199,44 +199,44 @@ function requestedTargets(message, botJid) {
         .filter(jid => jid && jid !== sender && jid !== normalizeJid(botJid || ''));
 }
 
-async function handleAdminIntent(sock, message, text, botJid) {
+async function handleAdminIntent(celia, message, text, botJid) {
     const action = adminIntent(text);
     if (!action) return false;
     const groupId = message.key.remoteJid;
     const sender = normalizeJid(message.key.participant || '');
-    const groupInfo = await getGroupInfo(message, sock);
-    const isOwner = checkIsOwner(sender, sender.split('@')[0], message, sock);
+    const groupInfo = await getGroupInfo(message, celia);
+    const isOwner = checkIsOwner(sender, sender.split('@')[0], message, celia);
     const permissions = getUserPermissions(sender, isOwner, Boolean(groupInfo.isAdmin));
     if (!permissions.canUseAdminCommands) {
-        await sock.sendMessage(groupId, {
+        await celia.sendMessage(groupId, {
             text: "t'es pas admin toi 😌 j'écoute que les admins pour ça",
             ...(sender ? { mentions: [sender] } : {}),
         }, { quoted: message });
         return true;
     }
     if (action === 'invite') {
-        const code = await sock.groupInviteCode(groupId);
-        await sock.sendMessage(groupId, { text: `Voici le lien du groupe : https://chat.whatsapp.com/${code}\nPartagez-le avec les personnes que vous souhaitez inviter.` }, { quoted: message });
+        const code = await celia.groupInviteCode(groupId);
+        await celia.sendMessage(groupId, { text: `Voici le lien du groupe : https://chat.whatsapp.com/${code}\nPartagez-le avec les personnes que vous souhaitez inviter.` }, { quoted: message });
         return true;
     }
 
     const targets = requestedTargets(message, botJid);
     if (!targets.length) {
-        await sock.sendMessage(groupId, { text: 'Mentionne la personne ou réponds directement à son message pour que je sache qui tu désignes.' }, { quoted: message });
+        await celia.sendMessage(groupId, { text: 'Mentionne la personne ou réponds directement à son message pour que je sache qui tu désignes.' }, { quoted: message });
         return true;
     }
     const operation = action === 'promote' ? 'promote' : action === 'demote' ? 'demote' : 'remove';
     try {
-        await sock.groupParticipantsUpdate(groupId, targets, operation);
+        await celia.groupParticipantsUpdate(groupId, targets, operation);
         const labels = {
             promote: 'D’accord, je lui ai donné les droits administrateur.',
             demote: 'D’accord, je lui ai retiré les droits administrateur.',
             remove: 'D’accord, la personne a été exclue du groupe.',
         };
-        await sock.sendMessage(groupId, { text: labels[operation], mentions: targets }, { quoted: message });
+        await celia.sendMessage(groupId, { text: labels[operation], mentions: targets }, { quoted: message });
     } catch (error) {
         console.error(`[Célia groupe] Action ${operation} impossible:`, error.message);
-        await sock.sendMessage(groupId, { text: 'Je n’ai pas pu faire ça. Vérifie que je suis administratrice du groupe.' }, { quoted: message });
+        await celia.sendMessage(groupId, { text: 'Je n’ai pas pu faire ça. Vérifie que je suis administratrice du groupe.' }, { quoted: message });
     }
     return true;
 }
@@ -313,7 +313,7 @@ async function makeSticker() {
     return stickers[Math.floor(Math.random() * stickers.length)];
 }
 
-export default function setupCeliaAIHandler(sock, config) {
+export default function setupCeliaAIHandler(celia, config) {
     let promptPromise;
     const scheduleQuietCheck = groupId => {
         clearTimeout(groupIdleTimers.get(groupId));
@@ -329,7 +329,7 @@ export default function setupCeliaAIHandler(sock, config) {
                 const answer = await generateReply(prompt, history, 'Le groupe',
                     `Le groupe est calme depuis un moment. Voici les derniers messages :\n${recent.slice(-8).join('\n')}\nSi cela semble naturel, lance une petite relance liée à la conversation, en un message court. Sinon réponds exactement [SKIP].`, config);
                 if (!answer || /^\[SKIP\]$/i.test(answer.trim())) return;
-                await sock.sendMessage(groupId, { text: answer.slice(0, 700) });
+                await celia.sendMessage(groupId, { text: answer.slice(0, 700) });
                 lastResponses.set(groupId, Date.now());
             } catch (error) {
                 console.error('[Célia] Relance du groupe impossible:', error.message);
@@ -339,7 +339,7 @@ export default function setupCeliaAIHandler(sock, config) {
         groupIdleTimers.set(groupId, timer);
     };
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    celia.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return;
         for (const message of messages || []) {
             const groupId = message.key?.remoteJid;
@@ -350,8 +350,8 @@ export default function setupCeliaAIHandler(sock, config) {
             if (seenMessages.size > 5000) seenMessages.clear();
 
             if (isViewOnce(message.message)) continue;
-            if (config.AUTO_READ_GROUP_MESSAGES !== false && typeof sock.readMessages === 'function') {
-                sock.readMessages([message.key]).catch(error => console.error('[Célia] Lecture auto impossible:', error.message));
+            if (config.AUTO_READ_GROUP_MESSAGES !== false && typeof celia.readMessages === 'function') {
+                celia.readMessages([message.key]).catch(error => console.error('[Célia] Lecture auto impossible:', error.message));
             }
             let text = getMessageText(message.message).trim();
             if (!text) {
@@ -362,7 +362,7 @@ export default function setupCeliaAIHandler(sock, config) {
                     try {
                         const audio = await downloadMediaMessage(message, 'buffer', {}, {
                             logger: console,
-                            reuploadRequest: sock.updateMediaMessage,
+                            reuploadRequest: celia.updateMediaMessage,
                         });
                         const mimeType = String(audioMessage.mimetype || 'audio/ogg').split(';')[0].trim();
                         text = await transcribeAudio(audio, mimeType, config);
@@ -373,7 +373,7 @@ export default function setupCeliaAIHandler(sock, config) {
                 }
             }
             const imageMessage = unwrapMessage(message.message).imageMessage;
-            const botJid = sock.user?.id;
+            const botJid = celia.user?.id;
             if (!botJid) continue;
 
             const triggered = isTriggered(message, text, botJid);
@@ -384,7 +384,7 @@ export default function setupCeliaAIHandler(sock, config) {
                 try {
                     const image = await downloadMediaMessage(message, 'buffer', {}, {
                         logger: console,
-                        reuploadRequest: sock.updateMediaMessage,
+                        reuploadRequest: celia.updateMediaMessage,
                     });
                     const mimeType = String(imageMessage.mimetype || 'image/jpeg').split(';')[0].trim();
                     const description = await describeImage(image, mimeType, imageMessage.caption || text, config);
@@ -407,10 +407,10 @@ export default function setupCeliaAIHandler(sock, config) {
 
             if (triggered) {
                 try {
-                    if (await handleAdminIntent(sock, message, text, botJid)) continue;
+                    if (await handleAdminIntent(celia, message, text, botJid)) continue;
                 } catch (error) {
                     console.error('[Célia groupe] Vérification de commande impossible:', error.message);
-                    await sock.sendMessage(groupId, { text: 'Je n’ai pas pu vérifier les droits ou faire cette action.' }, { quoted: message });
+                    await celia.sendMessage(groupId, { text: 'Je n’ai pas pu vérifier les droits ou faire cette action.' }, { quoted: message });
                     continue;
                 }
             }
@@ -432,23 +432,23 @@ export default function setupCeliaAIHandler(sock, config) {
                 if (!answer || (!triggered && /^\[SKIP\]$/i.test(answer.trim()))) continue;
 
                 const trimmedAnswer = answer.slice(0, 1800);
-                await sock.sendPresenceUpdate('composing', groupId);
+                await celia.sendPresenceUpdate('composing', groupId);
                 const sendAsAudio = trimmedAnswer.length >= 18 && Math.random() < config.AUDIO_REPLY_CHANCE;
                 const audio = sendAsAudio ? await generateVoice(trimmedAnswer, config) : null;
                 if (audio) {
                     const opusAudio = await toOpusVoiceNote(audio);
-                    await sock.sendPresenceUpdate('recording', groupId);
-                    await sock.sendMessage(groupId, opusAudio
+                    await celia.sendPresenceUpdate('recording', groupId);
+                    await celia.sendMessage(groupId, opusAudio
                         ? { audio: opusAudio, mimetype: 'audio/ogg; codecs=opus', ptt: true }
                         : { audio, mimetype: 'audio/wav', ptt: false }, { quoted: message });
                 } else {
-                    await sock.sendMessage(groupId, { text: trimmedAnswer }, { quoted: message });
+                    await celia.sendMessage(groupId, { text: trimmedAnswer }, { quoted: message });
                 }
 
                 if (Math.random() < config.STICKER_REPLY_CHANCE) {
-                    await sock.sendMessage(groupId, { sticker: await makeSticker() }, { quoted: message });
+                    await celia.sendMessage(groupId, { sticker: await makeSticker() }, { quoted: message });
                 }
-                await sock.sendPresenceUpdate('paused', groupId);
+                await celia.sendPresenceUpdate('paused', groupId);
 
                 const nextHistory = [
                     ...history,
@@ -457,7 +457,7 @@ export default function setupCeliaAIHandler(sock, config) {
                 ].slice(-MAX_HISTORY);
                 histories.set(groupId, nextHistory);
             } catch (error) {
-                await sock.sendPresenceUpdate('paused', groupId).catch(() => {});
+                await celia.sendPresenceUpdate('paused', groupId).catch(() => {});
                 console.error('[Célia IA] Erreur de réponse:', error.message);
             }
         }
