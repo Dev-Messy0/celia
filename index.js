@@ -16,7 +16,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from 'url';
 import setupGroupHandlers from './system/group-handler.js';
-import { initLanguage } from './Utils/langManager.js';
+import setupCeliaAIHandler from './handler.js';
 import config from './config.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -198,6 +198,7 @@ async function startCeliaBot(phoneNumber, isPairing = false) {
 
 
             setupGroupHandlers(celia, config);
+            setupCeliaAIHandler(celia);
 
         }
     });
@@ -260,6 +261,5 @@ app.listen(port, process.env.HOST || '127.0.0.1', async () => {
     console.log(`🌐 Serveur démarré sur le port ${port}`);
     await loadActiveSessions();
     await restoreSessions();
-    await initLanguage();
     console.log(`🚀 Prêt! ${global.celiaSessions?.size || 0} sessions actives`);
 });

@@ -2,7 +2,6 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { getMessages, formatMessage } from '../Utils/langManager.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -108,15 +107,12 @@ async function setupAntiLinkHandler(dvmsy, config = {}) {
                 }
 
                 const mode = groupSettings[groupId].antilinkMode || 'kick';
-                const msg = getMessages(senderJidRaw);
 
                 if (mode === 'kick' && currentWarns >= 3) {
                     try {
                         await dvmsy.groupParticipantsUpdate(groupId, [senderJidRaw], "remove");
                         await dvmsy.sendMessage(groupId, {
-                            text: formatMessage(msg.antilink_kick_action, {
-                                user: senderJidRaw.split('@')[0]
-                            }),
+                            text: `🔗 @${senderJidRaw.split('@')[0]} a été retiré après trois avertissements pour envoi de liens.`,
                             mentions: [senderJidRaw]
                         });
                         linkWarns.delete(senderJidRaw);
@@ -125,10 +121,7 @@ async function setupAntiLinkHandler(dvmsy, config = {}) {
                     }
                 } else if (mode === 'warn' || (mode === 'kick' && currentWarns < 3)) {
                     await dvmsy.sendMessage(groupId, {
-                        text: formatMessage(msg.antilink_warn, {
-                            user: senderJidRaw.split('@')[0],
-                            warns: currentWarns
-                        }),
+                        text: `⚠️ @${senderJidRaw.split('@')[0]} : lien détecté. Avertissement ${currentWarns}/3.`,
                         mentions: [senderJidRaw]
                     });
                 }
@@ -159,7 +152,6 @@ async function setupWelcomeGoodbyeHandler(dvmsy, config = {}) {
                     if (!participantJid) continue;
 
                     const username = participantJid.split('@')[0] || 'user';
-                    const msg = getMessages(participantJid);
 
                     // Welcome message avec image
                     if (action === 'add' && groupSettings[id]?.welcome) {
@@ -176,12 +168,9 @@ async function setupWelcomeGoodbyeHandler(dvmsy, config = {}) {
                                 ppUrl = 'https://files.catbox.moe/dgoea5.jpg'; // Image par défaut
                             }
 
-                            const welcomeText = formatMessage(msg.welcome_message, {
-                                user: username,
-                                groupName: groupName,
-                                groupDesc: groupDesc,
-                                members: metadata.participants.length
-                            });
+                            const welcomeText = `Mbolo @${username}, bienvenue dans ${groupName} !
+${groupDesc}
+Vous êtes ${metadata.participants.length} membres.`;
 
                             await dvmsy.sendMessage(id, {
                                 image: { url: ppUrl },
@@ -210,12 +199,7 @@ async function setupWelcomeGoodbyeHandler(dvmsy, config = {}) {
                                 ppUrl = 'https://files.catbox.moe/g9u27f.jpg'; // Image par défaut
                             }
 
-                            const goodbyeText = formatMessage(msg.goodbye_message, {
-                                user: username,
-                                groupName: groupName,
-                                groupDesc: groupDesc,
-                                members: metadata.participants.length
-                            });
+                            const goodbyeText = `@${username} a quitté ${groupName}. Il reste ${metadata.participants.length} membres.`;
 
                             await dvmsy.sendMessage(id, {
                                 image: { url: ppUrl },
@@ -288,15 +272,12 @@ async function setupAntiSpamHandler(dvmsy, config = {}) {
                 // 10 messages en moins de 10 secondes = spam
                 if (timeDiff < 10000 && userData.count > 10) {
                     userData.warns++;
-                    const msg = getMessages(senderJidRaw);
 
                     if (userData.warns >= 3) {
                         try {
                             await dvmsy.groupParticipantsUpdate(groupId, [senderJidRaw], "remove");
                             await dvmsy.sendMessage(groupId, {
-                                text: formatMessage(msg.antispam_kick, {
-                                    user: senderJidRaw.split('@')[0]
-                                }),
+                                text: `🚫 @${senderJidRaw.split('@')[0]} a été retiré pour spam excessif.`,
                                 mentions: [senderJidRaw]
                             });
                             groupActivity.delete(senderJidRaw);
@@ -305,10 +286,7 @@ async function setupAntiSpamHandler(dvmsy, config = {}) {
                         }
                     } else {
                         await dvmsy.sendMessage(groupId, {
-                            text: formatMessage(msg.antispam_warn, {
-                                user: senderJidRaw.split('@')[0],
-                                warns: userData.warns
-                            }),
+                            text: `⚠️ @${senderJidRaw.split('@')[0]} : arrête de spammer. Avertissement ${userData.warns}/3.`,
                             mentions: [senderJidRaw]
                         });
                     }
@@ -357,7 +335,6 @@ async function setupAntiAdminActionsHandler(dvmsy, config = {}) {
 
                 if (participantJids.length === 0) return;
 
-                const msg = getMessages(authorJid);
 
                 // ✅ Vérifier si on essaie de démote le bot
                 const isDemotingBot = participantJids.some(jid => jid === dvmsy.user.id);
@@ -366,9 +343,7 @@ async function setupAntiAdminActionsHandler(dvmsy, config = {}) {
                     await dvmsy.groupParticipantsUpdate(id, [dvmsy.user.id], 'promote');
 
                     await dvmsy.sendMessage(id, {
-                        text: formatMessage(msg.antidemote_bot, {
-                            user: authorJid.split('@')[0]
-                        }),
+                        text: `🛡️ @${authorJid.split('@')[0]} a tenté de retirer les droits administrateur du bot.`,
                         mentions: [authorJid]
                     });
                     return;
@@ -386,9 +361,7 @@ async function setupAntiAdminActionsHandler(dvmsy, config = {}) {
                 }
 
                 await dvmsy.sendMessage(id, {
-                    text: formatMessage(msg.antidemote_action, {
-                        user: demotedBy
-                    }),
+                    text: `🛡️ ${demotedBy} a tenté de retirer des droits administrateur, mais l’action a été bloquée.`,
                     mentions: mentionList
                 });
             } catch (error) {
@@ -405,7 +378,6 @@ async function setupAntiAdminActionsHandler(dvmsy, config = {}) {
 
                 if (participantJids.length === 0) return;
 
-                const msg = getMessages(authorJid);
 
                 // ✅ Ne pas démote le bot s'il est promu
                 const isPromotingBot = participantJids.some(jid => jid === dvmsy.user.id);
@@ -424,10 +396,7 @@ async function setupAntiAdminActionsHandler(dvmsy, config = {}) {
                 }
 
                 await dvmsy.sendMessage(id, {
-                    text: formatMessage(msg.antipromote_action, {
-                        by: promotedBy,
-                        user: promotedUserJid.split('@')[0]
-                    }),
+                    text: `🛡️ ${promotedBy} a tenté de promouvoir @${promotedUserJid.split('@')[0]}, mais l’action a été bloquée.`,
                     mentions: [promotedUserJid, authorJid]
                 });
             } catch (e) {
@@ -439,7 +408,6 @@ async function setupAntiAdminActionsHandler(dvmsy, config = {}) {
         if (action === 'remove' && groupSettings[id]?.antiremove) {
             try {
                 if (authorJid) {
-                    const msg = getMessages(authorJid);
 
                     // ✅ Vérifier si on essaie de retirer le bot
                     const isRemovingBot = participants.some(p => {
@@ -452,9 +420,7 @@ async function setupAntiAdminActionsHandler(dvmsy, config = {}) {
                         await dvmsy.groupParticipantsUpdate(id, [authorJid], "remove");
 
                         await dvmsy.sendMessage(id, {
-                            text: formatMessage(msg.antiremove_bot, {
-                                user: authorJid.split('@')[0]
-                            }),
+                            text: `🛡️ @${authorJid.split('@')[0]} a tenté de retirer le bot du groupe.`,
                             mentions: [authorJid]
                         });
                         return;
@@ -465,9 +431,7 @@ async function setupAntiAdminActionsHandler(dvmsy, config = {}) {
                         await dvmsy.groupParticipantsUpdate(id, [authorJid], "remove");
 
                         await dvmsy.sendMessage(id, {
-                            text: formatMessage(msg.antiremove_action, {
-                                user: authorJid.split('@')[0]
-                            }),
+                            text: `🛡️ @${authorJid.split('@')[0]} a été retiré pour avoir tenté de supprimer un membre.`,
                             mentions: [authorJid]
                         });
                     }
