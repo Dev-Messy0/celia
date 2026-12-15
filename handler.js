@@ -20,6 +20,13 @@ const lastGroupReactions = new Map();
 const pendingDmFollowups = new Map();
 const dmFollowupTimers = new Map();
 const knownOwnMessages = new Set();
+// Diagnostic process-local only: counts and stages, never message text or JIDs.
+const diagnostics = global.celiaDiagnostics ||= {
+    handlerAttached: 0, events: {}, inbound: 0, readAttempts: 0, readSuccess: 0,
+    readErrors: 0, dmRegistrationRequired: 0, groupIgnored: 0, aiAttempts: 0,
+    repliesSent: 0, aiErrors: 0, lastEventAt: null, lastEventType: null,
+    lastStage: 'starting', lastErrorAt: null, lastErrorName: null,
+};
 const ownMessagesPath = fileURLToPath(new URL('./data/celia-own-messages.txt', import.meta.url));
 let ownMessagesLoaded;
 const MAX_HISTORY = 16;
@@ -732,6 +739,8 @@ function toOpusVoiceNote(wavBuffer) {
 }
 
 export default function setupCeliaAIHandler(celia, config) {
+    diagnostics.handlerAttached += 1;
+    diagnostics.lastStage = 'handler_attached';
     let promptPromise;
     if (!statusTimers.has(celia)) {
         const statusContacts = new Set();
@@ -834,18 +843,33 @@ export default function setupCeliaAIHandler(celia, config) {
 
     celia.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify' && type !== 'append') return;
+        diagnostics.events[type] = (diagnostics.events[type] || 0) + 1;
+        diagnostics.lastEventAt = new Date().toISOString();
+        diagnostics.lastEventType = type;
+        diagnostics.lastStage = 'event_received';
         console.info(`[Célia messages] Événement ${type} reçu (${messages?.length || 0} message(s)).`);
         for (const message of messages || []) {
             const chatId = message.key?.remoteJid;
             const messageId = message.key?.id;
             if (!chatId || !messageId || message.key.fromMe) continue;
             const messageInfo = getMessageInfo(message, celia);
+            diagnostics.inbound += 1;
+            diagnostics.lastStage = 'inbound_message';
 
             const isGroup = chatId.endsWith('@g.us');
             if (config.AUTO_READ_MESSAGES !== false
                 && (!isGroup || config.AUTO_READ_GROUP_MESSAGES !== false)
                 && typeof celia.readMessages === 'function') {
-                celia.readMessages([message.key]).catch(error => console.error('[Célia] Lecture auto impossible:', error.message));
+                diagnostics.readAttempts += 1;
+                celia.readMessages([message.key]).then(() => {
+                    diagnostics.readSuccess += 1;
+                }).catch(error => {
+                    diagnostics.readErrors += 1;
+                    diagnostics.lastErrorAt = new Date().toISOString();
+                    diagnostics.lastErrorName = error?.name || 'Error';
+                    diagnostics.lastStage = 'read_error';
+                    console.error('[Célia] Lecture auto impossible:', error.message);
+                });
             }
 
             const dedupeKey = `${chatId}:${messageId}`;
@@ -951,6 +975,8 @@ export default function setupCeliaAIHandler(celia, config) {
                         continue;
                     }
                     if (!registeredContact) {
+                        diagnostics.dmRegistrationRequired += 1;
+                        diagnostics.lastStage = 'dm_registration_required';
                         const lastNotice = lastAuthorResponses.get(`registration:${senderJid}`) || 0;
                         if (Date.now() - lastNotice > 60 * 60 * 1000) {
                             lastAuthorResponses.set(`registration:${senderJid}`, Date.now());
@@ -1070,6 +1096,8 @@ export default function setupCeliaAIHandler(celia, config) {
                     if (!text) continue;
 
                     try {
+                        diagnostics.aiAttempts += 1;
+                        diagnostics.lastStage = 'dm_ai_generation';
                         const historyKey = `dm:${registeredContact.jid}`;
                         const speaker = registeredContact.name || message.pushName || senderJid.split('@')[0] || 'Toi';
                         await enqueueReply(chatId, async () => {
@@ -1099,6 +1127,8 @@ export default function setupCeliaAIHandler(celia, config) {
                                 await celia.sendPresenceUpdate('composing', chatId);
                                 sentReply = await celia.sendMessage(chatId, { text: reply }, { quoted: message });
                             }
+                            diagnostics.repliesSent += 1;
+                            diagnostics.lastStage = 'dm_reply_sent';
                             rememberOwnMessage(reply).catch(error => console.warn('[Célia] Mémorisation locale impossible:', error.message));
                             if (!hasDeferredReply) scheduleDmFollowup(chatId, senderJid, sentReply?.key?.id, historyKey, speaker);
                             if (Math.random() < (config.STICKER_REPLY_CHANCE ?? 0.33)) {
@@ -1113,6 +1143,10 @@ export default function setupCeliaAIHandler(celia, config) {
                         });
                         await celia.sendPresenceUpdate('paused', chatId);
                     } catch (error) {
+                        diagnostics.aiErrors += 1;
+                        diagnostics.lastErrorAt = new Date().toISOString();
+                        diagnostics.lastErrorName = error?.name || 'Error';
+                        diagnostics.lastStage = 'dm_reply_error';
                         await celia.sendPresenceUpdate('paused', chatId).catch(() => {});
                         console.error('[Célia DM] Erreur de réponse:', error.message);
                         await celia.sendMessage(chatId, { text: 'Je n’arrive pas à répondre pour le moment. Réessaie dans un instant.' }, { quoted: message }).catch(() => {});
@@ -1174,7 +1208,11 @@ export default function setupCeliaAIHandler(celia, config) {
             const randomEligible = senderJid
                 && Date.now() - (lastAuthorResponses.get(senderJid) || 0) >= authorCooldown
                 && Math.random() < randomChance;
-            if (!triggered && !randomEligible) continue;
+            if (!triggered && !randomEligible) {
+                diagnostics.groupIgnored += 1;
+                diagnostics.lastStage = 'group_not_triggered';
+                continue;
+            }
 
             if (triggered) {
                 try {
@@ -1194,6 +1232,8 @@ export default function setupCeliaAIHandler(celia, config) {
 
             await enqueueReply(groupId, async () => {
             try {
+                diagnostics.aiAttempts += 1;
+                diagnostics.lastStage = 'group_ai_generation';
                 promptPromise ||= readFile(promptPath, 'utf8');
                 const prompt = await promptPromise;
                 const history = await loadConversationHistory(groupId);
@@ -1205,10 +1245,10 @@ export default function setupCeliaAIHandler(celia, config) {
                 await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', groupId);
                 const answer = await generateReply(prompt, history, speaker, messageForModel, config);
                 if (!answer || (!triggered && /^\[SKIP\]$/i.test(answer.trim()))) {
+                    diagnostics.lastStage = 'group_ai_skipped';
                     await celia.sendPresenceUpdate('paused', groupId);
                     return;
                 }
-
                 const trimmedAnswer = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
                 const sendAsAudio = trimmedAnswer.length >= 18 && wantsAudio;
                 const audio = sendAsAudio ? await generateVoice(trimmedAnswer, config) : null;
@@ -1222,6 +1262,8 @@ export default function setupCeliaAIHandler(celia, config) {
                     await celia.sendPresenceUpdate('composing', groupId);
                     await celia.sendMessage(groupId, { text: trimmedAnswer }, { quoted: message });
                 }
+                diagnostics.repliesSent += 1;
+                diagnostics.lastStage = 'group_reply_sent';
                 rememberOwnMessage(trimmedAnswer).catch(error => console.warn('[Célia] Mémorisation locale impossible:', error.message));
 
                 if (Math.random() < (config.STICKER_REPLY_CHANCE ?? 0.33)) {
@@ -1237,6 +1279,10 @@ export default function setupCeliaAIHandler(celia, config) {
                 ].slice(-MAX_HISTORY);
                 await saveConversationHistory(groupId, nextHistory);
             } catch (error) {
+                diagnostics.aiErrors += 1;
+                diagnostics.lastErrorAt = new Date().toISOString();
+                diagnostics.lastErrorName = error?.name || 'Error';
+                diagnostics.lastStage = 'group_reply_error';
                 await celia.sendPresenceUpdate('paused', groupId).catch(() => {});
                 console.error('[Célia IA] Erreur de réponse:', error.message);
                 if (triggered) {

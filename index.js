@@ -336,6 +336,31 @@ app.get('/api/admin/status', (req, res) => {
     });
 });
 
+app.get('/api/admin/diagnostics', (req, res) => {
+    const current = global.celiaDiagnostics || {};
+    res.json({
+        success: true,
+        diagnostics: {
+            handlerAttached: current.handlerAttached || 0,
+            events: current.events || {},
+            inbound: current.inbound || 0,
+            readAttempts: current.readAttempts || 0,
+            readSuccess: current.readSuccess || 0,
+            readErrors: current.readErrors || 0,
+            dmRegistrationRequired: current.dmRegistrationRequired || 0,
+            groupIgnored: current.groupIgnored || 0,
+            aiAttempts: current.aiAttempts || 0,
+            repliesSent: current.repliesSent || 0,
+            aiErrors: current.aiErrors || 0,
+            lastEventAt: current.lastEventAt || null,
+            lastEventType: current.lastEventType || null,
+            lastStage: current.lastStage || 'starting',
+            lastErrorAt: current.lastErrorAt || null,
+            lastErrorName: current.lastErrorName || null,
+        },
+    });
+});
+
 app.post('/api/admin/connect/pair', async (req, res) => {
     if (!allowConnectionAttempt(req, res)) return;
     const number = validatePhoneNumber(req.body?.number);
