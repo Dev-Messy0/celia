@@ -16,6 +16,10 @@ const config = {
     "AQ.Ab8RN6IxQke0ynb6-yxehbJGVD75AqoXRvnnqkwCLTElp-nnDA"
   ],
   GEMINI_MODEL: "gemini-3.5-flash-lite",
+  GEMINI_MODEL_FALLBACKS: ["gemini-3.1-flash-lite"],
+  GEMINI_IMAGE_MODEL: "gemini-nano-banana-3",
+  GEMINI_IMAGE_MODEL_FALLBACKS: ["gemini-3.1-flash-image"],
+  GEMINI_IMAGE_TIMEOUT_MS: 120000,
   GEMINI_TRANSCRIBE_MODEL: "gemini-3.8-flash",
   AUDIO_TRANSCRIBE_TIMEOUT_MS: 60000,
   MAX_AUDIO_INPUT_BYTES: 15 * 1024 * 1024,

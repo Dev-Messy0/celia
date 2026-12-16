@@ -4,6 +4,8 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import sharp from 'sharp';
+import ytdl from 'ytdl-core';
+import ytSearch from 'yt-search';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import { checkIsOwner, getGroupInfo, getMessageInfo, getQuotedMessage, getUserPermissions } from './Utils/messageUtils.js';
 import { updateGroupSetting } from './system/group-handler.js';
@@ -110,7 +112,8 @@ async function editIfObviousWritingSlip(celia, chatId, sentMessage, text) {
 }
 
 function isGeminiServiceError(error) {
-    return /Gemini|modèle Gemini|cl[eé] Gemini|429|RESOURCE_EXHAUSTED|quota/i.test(String(error?.message || error));
+    return /(?:\b429\b|RESOURCE_EXHAUSTED|quota|rate limit|\b5\d\d\b|timeout|timed out|abort|network|fetch failed|ECONNRESET|ETIMEDOUT)/i
+        .test(String(error?.message || error));
 }
 
 const INSULT_PATTERN = /\b(?:idiot(?:e)?|stupide|imb[eé]cile|conn(?:ard|asse)|conne?|salaud|pute|d[eé]gage|tais-toi|ferme(?:-la|\s+ta\s+gueule)|tg)\b/iu;
@@ -138,7 +141,8 @@ async function generateReplyWhenAvailable(prompt, history, speaker, messageText,
 }
 
 function getGeminiApiKeys(config) {
-    return [...new Set([...(Array.isArray(config.GEMINI_API_KEYS) ? config.GEMINI_API_KEYS : []), config.GEMINI_API_KEY]
+    const singular = Array.isArray(config.GEMINI_API_KEY) ? config.GEMINI_API_KEY : [config.GEMINI_API_KEY];
+    return [...new Set([...(Array.isArray(config.GEMINI_API_KEYS) ? config.GEMINI_API_KEYS : []), ...singular]
         .filter(key => typeof key === 'string' && key.trim())
         .map(key => key.trim()))];
 }
@@ -164,11 +168,12 @@ async function fetchWithGeminiKeyFallback(url, options, config) {
             }
 
             lastResponse = response;
-            const retryable = [400, 401, 403, 404, 429, 500, 502, 503, 504].includes(response.status);
+            const retryable = [401, 403, 429, 500, 502, 503, 504].includes(response.status);
             if (!retryable || offset === keys.length - 1) return response;
             console.warn(`[Célia IA] Une clé Gemini a échoué (HTTP ${response.status}); essai de la clé de secours ${offset + 1}/${keys.length - 1}.`);
             await response.arrayBuffer();
         } catch (error) {
+            if (options.signal?.aborted) throw error;
             if (offset === keys.length - 1) throw error;
             console.warn(`[Célia IA] Requête Gemini impossible (${error.name}); essai d’une clé de secours.`);
         }
@@ -751,6 +756,20 @@ function isCeliaPhotoRequest(text) {
         || /\b(?:ta|tes|une|plusieurs|toutes?\s+les)\s+(?:photo(?:s)?|image(?:s)?|selfie(?:s)?)\b/i.test(text);
 }
 
+function isImageCreationRequest(text) {
+    const value = String(text || '');
+    const asksToCreate = /\b(?:g[eé]n[eè]re|cr[eé]e|fabrique|dessine|imagine|produis|fais(?:-moi|\s+moi)?)\b[\s\S]{0,100}\b(?:image|photo|illustration|visuel|dessin|logo|affiche)\b/i.test(value)
+        || /\b(?:je veux|j'aimerais|peux-tu me faire|pourrais-tu me faire)\s+(?:une?|des?)?\s*(?:image|photo|illustration|visuel|dessin|logo|affiche)\b/i.test(value);
+    const asksToEdit = /\b(?:modifie|retouche|transforme|change|am[eé]liore|efface|ajoute|remplace|d[eé]toure)\b[\s\S]{0,100}\b(?:image|photo|illustration|visuel|dessin|fond|arrière.plan)\b/i.test(value);
+    return asksToCreate || asksToEdit;
+}
+
+function isMusicDownloadRequest(text) {
+    return /\b(?:t[eé]l[eé]charge|t[eé]l[eé]charger|download|envoie|envoie-moi|trouve|cherche|r[eé]cup[eè]re)\b[\s\S]{0,100}\b(?:musique|son|chanson|morceau|audio|mp3|titre)\b/i.test(String(text || ''))
+        || (/\b(?:t[eé]l[eé]charge|download|r[eé]cup[eè]re)\b/i.test(String(text || '')) && /(?:youtube\.com|youtu\.be)/i.test(String(text || '')))
+        || /^(?:\.song|!song|\/song)\s+\S/i.test(String(text || '').trim());
+}
+
 function isCeliaVideoRequest(text) {
     return /\b(?:envoie|montre|partage|balance|envoi)\b[\s\S]{0,60}\b(?:vid[eé]o|clip)\b/i.test(text)
         || /\b(?:ta|une)\s+vid[eé]o\b/i.test(text);
@@ -846,6 +865,116 @@ async function sendCeliaPhoto(celia, chatId, message, config, contactJid, multip
     if (!sent) await celia.sendMessage(chatId, { text: 'Je n’ai pas de photo configurée pour le moment.' }, message ? { quoted: message } : {});
 }
 
+async function createOrEditImage(image, mimeType, prompt, config) {
+    const models = [...new Set([
+        config.GEMINI_IMAGE_MODEL || 'gemini-nano-banana-3',
+        ...(Array.isArray(config.GEMINI_IMAGE_MODEL_FALLBACKS) ? config.GEMINI_IMAGE_MODEL_FALLBACKS : ['gemini-3.1-flash-image']),
+    ].filter(Boolean))];
+    const input = [];
+    if (image?.length) input.push({ type: 'image', mime_type: mimeType || 'image/jpeg', data: image.toString('base64') });
+    input.push({ type: 'text', text: `${prompt.trim()}\nRetourne une image correspondant à la demande. Ne réponds pas uniquement par du texte.` });
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), config.GEMINI_IMAGE_TIMEOUT_MS || 120_000);
+    try {
+        let lastError;
+        for (const model of models) {
+            const response = await fetchWithGeminiKeyFallback('https://generativelanguage.googleapis.com/v1beta/interactions', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', 'Api-Revision': '2026-05-20' },
+                body: JSON.stringify({
+                    model,
+                    input,
+                    response_format: { type: 'image', mime_type: 'image/png', image_size: '1K' },
+                }),
+                signal: controller.signal,
+            }, config);
+            if (!response.ok) {
+                const detail = (await response.text()).slice(0, 300);
+                lastError = new Error(`Génération d’image Gemini HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+                if (![404, 429, 500, 502, 503, 504].includes(response.status)) throw lastError;
+                continue;
+            }
+            const result = await response.json();
+            const imageData = result.output_image?.data
+                || result.steps?.flatMap(step => step.content || [])
+                    .filter(part => part.type === 'image' && part.data).at(-1)?.data;
+            if (!imageData) {
+                lastError = new Error(`Le modèle ${model} n’a renvoyé aucun fichier image.`);
+                continue;
+            }
+            const output = Buffer.from(imageData, 'base64');
+            if (output.length > 20 * 1024 * 1024) throw new Error('Image générée trop volumineuse pour WhatsApp.');
+            return output;
+        }
+        throw lastError || new Error('Aucun modèle image Gemini disponible.');
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+function getMusicSearchQuery(text) {
+    return String(text || '')
+        .replace(/^(?:\.song|!song|\/song)\s*/i, '')
+        .replace(/\b(?:c[eé]lia|s'il te pla[iî]t|stp|moi|cette|ce|cet|t[eé]l[eé]charge(?:-moi)?|t[eé]l[eé]charger|download|envoie(?:-moi)?|trouve(?:-moi)?|cherche(?:-moi)?|r[eé]cup[eè]re(?:-moi)?|la musique|une musique|le son|un son|la chanson|une chanson|le morceau|un morceau|en mp3)\b/gi, ' ')
+        .replace(/\s+/g, ' ').trim();
+}
+
+async function downloadMusicFromYouTube(query) {
+    const directUrl = String(query).match(/https?:\/\/(?:www\.)?(?:youtube\.com|youtu\.be)\/\S+/i)?.[0];
+    let video = null;
+    if (directUrl && ytdl.validateURL(directUrl)) video = { url: directUrl };
+    else {
+        const search = await ytSearch(query);
+        video = search.videos?.find(item => item.seconds > 0 && item.seconds <= 8 * 60);
+    }
+    if (!video?.url || !ytdl.validateURL(video.url)) throw new Error('Aucun morceau court trouvé pour cette recherche.');
+    const info = await ytdl.getInfo(video.url);
+    if (Number(info.videoDetails?.lengthSeconds || 0) > 8 * 60) throw new Error('Ce morceau dépasse la durée autorisée pour l’envoi WhatsApp.');
+    const stream = ytdl.downloadFromInfo(info, { quality: 'highestaudio', filter: 'audioonly', highWaterMark: 1 << 20 });
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of stream) {
+        size += chunk.length;
+        if (size > 24 * 1024 * 1024) {
+            stream.destroy(new Error('Le fichier audio est trop volumineux.'));
+            throw new Error('Le fichier audio est trop volumineux.');
+        }
+        chunks.push(chunk);
+    }
+    const source = Buffer.concat(chunks);
+    const audio = await runFfmpegBuffer(source, ['-vn', '-ac', '2', '-b:a', '128k', '-f', 'mp3', 'pipe:1'], 15 * 1024 * 1024, 90_000);
+    return { audio, title: String(info.videoDetails?.title || video.title).slice(0, 120), url: video.url };
+}
+
+async function handleImageCreationRequest(celia, chatId, message, text, config) {
+    const image = unwrapMessage(message.message).imageMessage;
+    if (/\b(?:modifie|retouche|transforme|change|am[eé]liore|efface|ajoute|remplace|d[eé]toure)\b/i.test(text) && !image) {
+        await celia.sendMessage(chatId, { text: 'Envoie l’image à modifier avec ta consigne dans le même message.' }, { quoted: message });
+        return true;
+    }
+    let source = null;
+    let mimeType = 'image/jpeg';
+    if (image) {
+        source = await downloadMediaMessage(message, 'buffer', {}, { logger: console, reuploadRequest: celia.updateMediaMessage });
+        mimeType = String(image.mimetype || mimeType).split(';')[0].trim();
+    }
+    const prompt = text.replace(/@?c[eé]lia/ig, '').trim();
+    const generated = await createOrEditImage(source, mimeType, prompt, config);
+    await celia.sendMessage(chatId, { image: generated, mimetype: 'image/png', caption: 'Voilà.' }, { quoted: message });
+    return true;
+}
+
+async function handleMusicDownloadRequest(celia, chatId, message, text) {
+    const query = getMusicSearchQuery(text);
+    if (!query) {
+        await celia.sendMessage(chatId, { text: 'Envoie le nom du morceau et de l’artiste que tu cherches.' }, { quoted: message });
+        return true;
+    }
+    const { audio, title } = await downloadMusicFromYouTube(query);
+    await celia.sendMessage(chatId, { audio, mimetype: 'audio/mpeg', fileName: `${title.replace(/[\\/:*?"<>|]/g, '').slice(0, 80)}.mp3`, ptt: false }, { quoted: message });
+    return true;
+}
+
 async function sendCeliaVideo(celia, chatId, message, config, contactJid) {
     const videos = await getCeliaVideos(config);
     const videoPath = chooseRandomMediaPath(videos, lastCeliaVideoByContact, contactJid);
@@ -886,7 +1015,7 @@ async function generateReply(prompt, history, speaker, messageText, config) {
         config.GEMINI_MODEL,
         ...(Array.isArray(config.GEMINI_MODEL_FALLBACKS)
             ? config.GEMINI_MODEL_FALLBACKS
-            : ['gemini-3.1-flash-lite', 'gemini-3.8-flash']),
+            : ['gemini-3.1-flash-lite']),
     ].filter(Boolean))];
     const contextHistory = history.slice(-20);
     const currentTime = new Intl.DateTimeFormat('fr-GA', {
@@ -902,7 +1031,7 @@ async function generateReply(prompt, history, speaker, messageText, config) {
     let lastError;
     for (const model of models) {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 10_000);
+        const timeout = setTimeout(() => controller.abort(), 20_000);
         try {
             const response = await fetchWithGeminiKeyFallback(
                 `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
@@ -1019,7 +1148,7 @@ async function describeImage(image, mimeType, caption, config) {
     return result.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim() || '';
 }
 
-function runFfmpegBuffer(input, args, maxOutputBytes = 12 * 1024 * 1024) {
+function runFfmpegBuffer(input, args, maxOutputBytes = 12 * 1024 * 1024, timeoutMs = 20_000) {
     return new Promise((resolve, reject) => {
         const ffmpeg = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', ...args]);
         const chunks = [];
@@ -1027,7 +1156,7 @@ function runFfmpegBuffer(input, args, maxOutputBytes = 12 * 1024 * 1024) {
         const timeout = setTimeout(() => {
             ffmpeg.kill('SIGKILL');
             reject(new Error('La conversion vidéo a dépassé le délai autorisé.'));
-        }, 20_000);
+        }, timeoutMs);
         ffmpeg.stdout.on('data', chunk => {
             outputBytes += chunk.length;
             if (outputBytes > maxOutputBytes) {
@@ -1781,6 +1910,24 @@ export default function setupCeliaAIHandler(celia, config) {
                         }, { quoted: message }).catch(() => {});
                         continue;
                     }
+                    if (isImageCreationRequest(text)) {
+                        try {
+                            await handleImageCreationRequest(celia, chatId, message, text, config);
+                        } catch (error) {
+                            console.error('[Célia image] Génération/modification impossible:', error.message);
+                            await celia.sendMessage(chatId, { text: 'Je n’ai pas réussi à créer l’image cette fois.' }, { quoted: message }).catch(() => {});
+                        }
+                        continue;
+                    }
+                    if (isMusicDownloadRequest(text)) {
+                        try {
+                            await handleMusicDownloadRequest(celia, chatId, message, text);
+                        } catch (error) {
+                            console.error('[Célia musique] Téléchargement impossible:', error.message);
+                            await celia.sendMessage(chatId, { text: 'Je n’ai pas réussi à récupérer ce morceau. Donne-moi son titre et l’artiste.' }, { quoted: message }).catch(() => {});
+                        }
+                        continue;
+                    }
                     const hasDeferredReply = hasBusyCommitment(text);
                     if (dmVideo && hasGeminiApiKey(config)) {
                         try {
@@ -2008,6 +2155,24 @@ export default function setupCeliaAIHandler(celia, config) {
             const triggered = ownerInGroup || isTriggered(message, text, botJids);
             const randomChance = config.RANDOM_GROUP_REPLY_CHANCE ?? 0.035;
             const authorCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90000;
+            if (triggered && isImageCreationRequest(text)) {
+                try {
+                    await handleImageCreationRequest(celia, groupId, message, text, config);
+                } catch (error) {
+                    console.error('[Célia groupe image] Génération/modification impossible:', error.message);
+                    await celia.sendMessage(groupId, { text: 'Je n’ai pas réussi à créer l’image cette fois.' }, { quoted: message }).catch(() => {});
+                }
+                continue;
+            }
+            if (triggered && isMusicDownloadRequest(text)) {
+                try {
+                    await handleMusicDownloadRequest(celia, groupId, message, text);
+                } catch (error) {
+                    console.error('[Célia groupe musique] Téléchargement impossible:', error.message);
+                    await celia.sendMessage(groupId, { text: 'Je n’ai pas réussi à récupérer ce morceau. Donne-moi son titre et l’artiste.' }, { quoted: message }).catch(() => {});
+                }
+                continue;
+            }
             if (videoMessage && hasGeminiApiKey(config)) {
                 try {
                     const videoResult = await analyzeShortVideo(celia, { ...message, message: groupContent }, videoMessage, config, videoMessage.caption || text);
