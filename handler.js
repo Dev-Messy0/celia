@@ -22,7 +22,6 @@ const lastGroupReactions = new Map();
 const pendingDmFollowups = new Map();
 const dmFollowupTimers = new Map();
 const relationshipCache = new Map();
-const aiUnavailableChats = new Map();
 const seenStatusMessages = new Set();
 const knownOwnMessages = new Set();
 const lastCeliaPhotoByContact = new Map();
@@ -49,21 +48,11 @@ let geminiKeyCursor = 0;
 async function enqueueReply(chatId, task) {
     const previous = replyQueues.get(chatId) || Promise.resolve();
     const execution = previous.catch(() => {}).then(task);
-    let timeout;
-    const timeoutMs = 120_000;
-    const next = Promise.race([
-        execution,
-        new Promise((_, reject) => {
-            timeout = setTimeout(() => reject(new Error(`Réponse bloquée après ${timeoutMs} ms.`)), timeoutMs);
-            timeout.unref?.();
-        }),
-    ]);
-    replyQueues.set(chatId, next);
+    replyQueues.set(chatId, execution);
     try {
-        return await next;
+        return await execution;
     } finally {
-        clearTimeout(timeout);
-        if (replyQueues.get(chatId) === next) replyQueues.delete(chatId);
+        if (replyQueues.get(chatId) === execution) replyQueues.delete(chatId);
     }
 }
 
@@ -100,33 +89,17 @@ function isGeminiServiceError(error) {
     return /Gemini|modèle Gemini|cl[eé] Gemini|429|RESOURCE_EXHAUSTED|quota/i.test(String(error?.message || error));
 }
 
-async function notifyAiUnavailable(celia, chatId, message) {
-    const now = Date.now();
-    const previous = aiUnavailableChats.get(chatId);
-    if (previous && now - previous.lastNoticeAt < 15 * 60 * 1000) return;
-    const notices = [
-        'Oups, je n’arrive pas à répondre là. Je reviens dès que ça remarche.',
-        'Ça bloque de mon côté pour le moment. Je te réponds dès que c’est reparti.',
-        'Je n’arrive pas à envoyer ma réponse maintenant. Je reprends dès que ça fonctionne.',
-    ];
-    const choices = notices.filter(text => text !== previous?.notice);
-    const notice = choices[Math.floor(Math.random() * choices.length)];
-    aiUnavailableChats.set(chatId, { since: previous?.since || now, lastNoticeAt: now, notice });
-    if (aiUnavailableChats.size > 2000) aiUnavailableChats.delete(aiUnavailableChats.keys().next().value);
-    await celia.sendMessage(chatId, { text: notice }, message ? { quoted: message } : {}).catch(() => {});
-}
-
-async function notifyAiRecovered(celia) {
-    if (!aiUnavailableChats.size) return;
-    const notices = [
-        'C’est reparti, je peux te répondre maintenant.',
-        'Ça fonctionne à nouveau. Je reprends ton message.',
-        'Ouf, c’est revenu. Je te réponds.',
-    ];
-    const chats = [...aiUnavailableChats.keys()];
-    aiUnavailableChats.clear();
-    for (const chatId of chats) {
-        await celia.sendMessage(chatId, { text: notices[Math.floor(Math.random() * notices.length)] }).catch(() => {});
+async function generateReplyWhenAvailable(prompt, history, speaker, messageText, config) {
+    let retryDelayMs = 5_000;
+    while (true) {
+        try {
+            return await generateReply(prompt, history, speaker, messageText, config);
+        } catch (error) {
+            if (!isGeminiServiceError(error)) throw error;
+            console.warn(`[Célia IA] Service indisponible; nouvel essai dans ${Math.round(retryDelayMs / 1000)} s.`);
+            await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+            retryDelayMs = Math.min(retryDelayMs * 2, 60_000);
+        }
     }
 }
 
@@ -1865,8 +1838,7 @@ export default function setupCeliaAIHandler(celia, config) {
                             };
                             await saveConversationHistory(historyKey, [...history, userTurn].slice(-MAX_HISTORY));
                             if (dmMemoryMediaType) scheduleMediaMemoryRedaction(historyKey, messageId, speaker, dmMemoryMediaType);
-                            const answer = await generateReply(dmPrompt, history, speaker, dmMessageText, config);
-                            await notifyAiRecovered(celia, chatId);
+                            const answer = await generateReplyWhenAvailable(dmPrompt, history, speaker, dmMessageText, config);
                             if (!answer) {
                                 await celia.sendPresenceUpdate('paused', chatId);
                                 return;
@@ -1917,11 +1889,6 @@ export default function setupCeliaAIHandler(celia, config) {
                         diagnostics.lastStage = 'dm_reply_error';
                         await celia.sendPresenceUpdate('paused', chatId).catch(() => {});
                         console.error('[Célia DM] Erreur de réponse:', error.message);
-                        if (isGeminiServiceError(error)) {
-                            await notifyAiUnavailable(celia, chatId, message);
-                        } else {
-                            await celia.sendMessage(chatId, { text: 'Je n’arrive pas à répondre là. Réessaie dans un instant.' }, { quoted: message }).catch(() => {});
-                        }
                     }
                 } catch (error) {
                     diagnostics.lastStage = 'dm_registration_error';
@@ -2084,8 +2051,7 @@ export default function setupCeliaAIHandler(celia, config) {
                 if (groupMemoryMediaType) scheduleMediaMemoryRedaction(groupId, messageId, speaker, groupMemoryMediaType);
                 const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
                 await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', groupId);
-                const answer = await generateReply(prompt, history, speaker, messageForModel, config);
-                await notifyAiRecovered(celia, groupId);
+                const answer = await generateReplyWhenAvailable(prompt, history, speaker, messageForModel, config);
                 if (!answer || (!triggered && !explicitAudioRequest && /^\[SKIP\]$/i.test(answer.trim()))) {
                     diagnostics.lastStage = 'group_ai_skipped';
                     await celia.sendPresenceUpdate('paused', groupId);
@@ -2136,11 +2102,6 @@ export default function setupCeliaAIHandler(celia, config) {
                 diagnostics.lastStage = 'group_reply_error';
                 await celia.sendPresenceUpdate('paused', groupId).catch(() => {});
                 console.error('[Célia IA] Erreur de réponse:', error.message);
-                if (isGeminiServiceError(error)) {
-                    await notifyAiUnavailable(celia, groupId, message);
-                } else if (triggered) {
-                    await celia.sendMessage(groupId, { text: 'Je n’arrive pas à répondre pour le moment. Réessaie dans un instant.' }, { quoted: message }).catch(() => {});
-                }
             }
             });
         }
