@@ -61,8 +61,9 @@ async function enqueueReply(chatId, task) {
     }
 }
 
-function limitReplyLength(value, limit = 350) {
-    const answer = String(value || '').trim();
+function limitReplyLength(value, limit = 180) {
+    const answer = String(value || '').replace(/\s*\n+\s*/g, ' ').trim();
+    limit = Math.min(Number(limit) || 180, 180);
     if (answer.length <= limit) return answer;
     const shortened = answer.slice(0, Math.max(1, limit - 1));
     const boundary = shortened.lastIndexOf(' ');
@@ -74,7 +75,6 @@ function correctObviousWritingSlip(value) {
         .replace(/\b(je|tu|il|elle|on|nous|vous|ils|elles|le|la|les|un|une|des|de|du|et|mais|que|qui|est|suis|a|à)\s+\1\b/giu, '$1')
         .replace(/[ \t]{2,}/g, ' ')
         .replace(/\s+([,;:!?])/g, '$1')
-        .replace(/([!?.,])\1{2,}/g, '$1$1')
         .trim();
 }
 
@@ -92,6 +92,13 @@ async function editIfObviousWritingSlip(celia, chatId, sentMessage, text) {
 
 function isGeminiServiceError(error) {
     return /Gemini|modèle Gemini|cl[eé] Gemini|429|RESOURCE_EXHAUSTED|quota/i.test(String(error?.message || error));
+}
+
+const INSULT_PATTERN = /\b(?:idiot(?:e)?|stupide|imb[eé]cile|conn(?:ard|asse)|conne?|salaud|pute|d[eé]gage|tais-toi|ferme(?:-la|\s+ta\s+gueule)|tg)\b/iu;
+
+function avoidInsultInReply(answer, preference) {
+    if (!preference || !INSULT_PATTERN.test(String(answer || ''))) return answer;
+    return 'D’accord, je fais attention à ma façon de te parler. Dis-moi ce que tu voulais me dire.';
 }
 
 async function generateReplyWhenAvailable(prompt, history, speaker, messageText, config, isCurrent = () => true) {
@@ -527,9 +534,33 @@ function relationshipFilePath(jid) {
     return fileURLToPath(new URL(`./data/relationships/${digest}.json`, import.meta.url));
 }
 
+function asksToStopInsults(text) {
+    const message = String(text || '').toLocaleLowerCase('fr');
+    return /\b(?:arr[eê]te|stop|cesse)\b.{0,60}\b(?:insult\w*|injur\w*)\b/u.test(message)
+        || /\bne\b.{0,35}\b(?:insult\w*|injur\w*)\b.{0,20}\b(?:plus|pas)\b/u.test(message)
+        || /\bpas\s+d['’]?insult\w*/u.test(message);
+}
+
+async function rememberNoInsultsPreference(jid, text) {
+    const contact = normalizeJid(jid || '');
+    if (!contact || !asksToStopInsults(text)) return;
+    const memory = relationshipCache.get(contact)
+        || await readJsonFile(relationshipFilePath(contact), { level: 0, updatedAt: 0 });
+    if (memory.avoidInsults) {
+        relationshipCache.set(contact, memory);
+        return;
+    }
+    const updated = { ...memory, avoidInsults: true, updatedAt: Date.now() };
+    relationshipCache.set(contact, updated);
+    await writeJsonFile(relationshipFilePath(contact), updated).catch(error => {
+        console.warn('[Célia mémoire] Préférence de ton non sauvegardée:', error.message);
+    });
+}
+
 async function updateRelationshipMemory(jid, text) {
     const contact = normalizeJid(jid || '');
     if (!contact) return { level: 0, context: '' };
+    await rememberNoInsultsPreference(contact, text);
     const message = String(text || '').toLocaleLowerCase('fr');
     const kind = /\b(merci|t'es gentil|tu es gentil|tu es adorable|je t'appr[eé]cie|tu m'as aid[eé]|tu assures|tu me fais rire|prends soin de toi)\b/.test(message)
         ? 1
@@ -538,16 +569,17 @@ async function updateRelationshipMemory(jid, text) {
     if (!memory) memory = await readJsonFile(relationshipFilePath(contact), { level: 0, updatedAt: 0 });
     const level = kind ? Math.max(0, Math.min(5, Number(memory.level || 0) + kind)) : Number(memory.level || 0);
     if (kind) {
-        memory = { level, updatedAt: Date.now() };
+        memory = { ...memory, level, updatedAt: Date.now() };
         await writeJsonFile(relationshipFilePath(contact), memory).catch(error => {
             console.warn('[Célia mémoire] Relation non sauvegardée:', error.message);
         });
     }
     relationshipCache.set(contact, memory);
-    const context = level >= 4 ? 'Vous êtes devenus proches au fil de vos échanges. Reste affectueuse sans être envahissante.'
+    const contextParts = [level >= 4 ? 'Vous êtes devenus proches au fil de vos échanges. Reste affectueuse sans être envahissante.'
         : level >= 2 ? 'Vous avez déjà une bonne entente. Garde un ton familier et chaleureux.'
-            : level === 1 ? 'Vous commencez à bien vous entendre. Reste ouverte et naturelle.' : '';
-    return { level, context };
+            : level === 1 ? 'Vous commencez à bien vous entendre. Reste ouverte et naturelle.' : ''];
+    if (memory.avoidInsults) contextParts.push('Cette personne t’a demandé d’arrêter les insultes. Ne l’insulte plus, même pour rire ou en réponse à une provocation. Reste calme et réponds au sujet.');
+    return { level, context: contextParts.filter(Boolean).join(' '), avoidInsults: Boolean(memory.avoidInsults) };
 }
 
 function addStatusContact(contacts, contact) {
@@ -858,13 +890,13 @@ async function generateReply(prompt, history, speaker, messageText, config) {
                     method: 'POST',
                     headers: { 'content-type': 'application/json' },
                     body: JSON.stringify({
-                        systemInstruction: { parts: [{ text: `${prompt}\n\nDATE ET HEURE ACTUELLES\nNous sommes le ${currentTime} (fuseau Africa/Libreville). Utilise cette date pour comprendre « aujourd’hui », les échéances et les anniversaires. Ne prétends pas connaître une actualité récente sans vérification.${currentEventsRequest ? '\nLa demande porte sur des informations récentes : vérifie-les avec la recherche Google activée pour cette requête. Reste brève et cite au moins une source consultée.' : ''}\n\nCONTINUITÉ DE CONVERSATION — PRIORITÉ\nL’historique ci-dessous est le fil de la conversation, dans l’ordre. Les messages de l’utilisateur et tes réponses précédentes sont distincts : ne confonds jamais qui a dit quoi. Avant d’écrire, identifie mentalement le sujet en cours, la dernière question posée, ce que la personne attend et les éléments déjà établis. Réponds précisément au dernier message en tenant compte de ce contexte, même s’il est très court (« oui », « pourquoi ? », « et après ? »). Reste sur le sujet déjà engagé tant que la personne ne l’a pas changé ou terminé. Ne lance pas un nouveau sujet, ne réponds pas à côté, ne répète pas une réponse déjà donnée et ne prétends pas qu’une étape est faite si elle ne l’est pas. Si la personne reprend un sujet après une pause, repars des derniers échanges pertinents au lieu de recommencer la conversation. Ne contredis pas les informations établies; si tu as fait une erreur, corrige-la simplement. Si une référence reste vraiment ambiguë malgré l’historique, pose une seule question courte plutôt que d’inventer.${repetitionNote}` }] },
+                        systemInstruction: { parts: [{ text: `${prompt}\n\nDATE ET HEURE ACTUELLES\nNous sommes le ${currentTime} (fuseau Africa/Libreville). Utilise cette date pour comprendre « aujourd’hui », les échéances et les anniversaires. Ne prétends pas connaître une actualité récente sans vérification.${currentEventsRequest ? '\nLa demande porte sur des informations récentes : vérifie-les avec la recherche Google activée pour cette requête. Reste brève et cite au moins une source consultée.' : ''}\n\nCONTINUITÉ DE CONVERSATION — PRIORITÉ\nL’historique ci-dessous est le fil de la conversation, dans l’ordre. Les messages de l’utilisateur et tes réponses précédentes sont distincts : ne confonds jamais qui a dit quoi. Avant d’écrire, identifie mentalement le sujet en cours, la dernière question posée, ce que la personne attend et les éléments déjà établis. Réponds précisément au dernier message en tenant compte de ce contexte, même s’il est très court (« oui », « pourquoi ? », « et après ? »). Reste sur le sujet déjà engagé tant que la personne ne l’a pas changé ou terminé. Ne lance pas un nouveau sujet, ne réponds pas à côté, ne répète pas une réponse déjà donnée et ne prétends pas qu’une étape est faite si elle ne l’est pas. Si la personne reprend un sujet après une pause, repars des derniers échanges pertinents au lieu de recommencer la conversation. Ne contredis pas les informations établies; si tu as fait une erreur, corrige-la simplement. Si une référence reste vraiment ambiguë malgré l’historique, pose une seule question courte plutôt que d’inventer.\n\nFORMAT DE RÉPONSE\nFais un seul envoi, directement utile, de une ou deux phrases courtes (environ 180 caractères maximum). N’ajoute ni deuxième message, ni conclusion, ni relance, ni détail hors sujet. Développe seulement si la personne demande explicitement une explication détaillée.${repetitionNote}` }] },
                         contents: [
                             ...contextHistory,
                             { role: 'user', parts: [{ text: `${speaker}: ${messageText}` }] },
                         ],
                         ...(currentEventsRequest && config.GEMINI_SEARCH_CURRENT_EVENTS !== false ? { tools: [{ google_search: {} }] } : {}),
-                        generationConfig: { maxOutputTokens: 220, temperature: 0.7 },
+                        generationConfig: { maxOutputTokens: 110, temperature: 0.55 },
                     }),
                     signal: controller.signal,
                 },
@@ -1846,7 +1878,8 @@ export default function setupCeliaAIHandler(celia, config) {
                             };
                             await saveConversationHistory(historyKey, [...history, userTurn].slice(-MAX_HISTORY));
                             if (dmMemoryMediaType) scheduleMediaMemoryRedaction(historyKey, messageId, speaker, dmMemoryMediaType);
-                            const answer = await generateReplyWhenAvailable(dmPrompt, history, speaker, dmMessageText, config, isCurrent);
+                            const generatedAnswer = await generateReplyWhenAvailable(dmPrompt, history, speaker, dmMessageText, config, isCurrent);
+                            const answer = avoidInsultInReply(generatedAnswer, relationship.avoidInsults);
                             if (!answer || !isCurrent()) {
                                 await celia.sendPresenceUpdate('paused', chatId);
                                 return;
@@ -1878,7 +1911,6 @@ export default function setupCeliaAIHandler(celia, config) {
                             diagnostics.repliesSent += 1;
                             diagnostics.lastStage = 'dm_reply_sent';
                             rememberOwnMessage(reply).catch(error => console.warn('[Célia] Mémorisation locale impossible:', error.message));
-                            if (!hasDeferredReply) scheduleDmFollowup(chatId, senderJid, sentReply?.key?.id, historyKey, speaker);
                             if (Math.random() < (config.STICKER_REPLY_CHANCE ?? 0.33)) {
                                 const sticker = await makeSticker();
                                 if (sticker) await celia.sendMessage(chatId, { sticker });
@@ -1988,13 +2020,15 @@ export default function setupCeliaAIHandler(celia, config) {
             const recent = recentGroupMessages.get(groupId) || [];
             recent.push(`${speaker} [${senderJid}]: ${text}`);
             recentGroupMessages.set(groupId, recent.slice(-12));
-            scheduleQuietCheck(groupId);
+            await rememberNoInsultsPreference(senderJid, text);
 
             const explicitAudioRequest = isExplicitAudioReplyRequest(text);
-            const randomEligible = senderJid
-                && Date.now() - (lastAuthorResponses.get(senderJid) || 0) >= authorCooldown
-                && Math.random() < randomChance;
-            if (!triggered && !randomEligible && !explicitAudioRequest) {
+            if (!triggered && !explicitAudioRequest) {
+                const previousHistory = await loadConversationHistory(groupId);
+                await saveConversationHistory(groupId, [...previousHistory, {
+                    role: 'user', parts: [{ text: `${speaker}: ${text}` }], senderJid,
+                    ...(groupMemoryMediaType ? { mediaRef: messageId, mediaType: groupMemoryMediaType } : {}),
+                }].slice(-MAX_HISTORY));
                 diagnostics.groupIgnored += 1;
                 diagnostics.lastStage = 'group_not_triggered';
                 continue;
@@ -2063,7 +2097,8 @@ export default function setupCeliaAIHandler(celia, config) {
                 if (groupMemoryMediaType) scheduleMediaMemoryRedaction(groupId, messageId, speaker, groupMemoryMediaType);
                 const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
                 await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', groupId);
-                const answer = await generateReplyWhenAvailable(prompt, history, speaker, messageForModel, config, isCurrent);
+                const generatedAnswer = await generateReplyWhenAvailable(prompt, history, speaker, messageForModel, config, isCurrent);
+                const answer = avoidInsultInReply(generatedAnswer, relationship.avoidInsults);
                 if (!answer || !isCurrent() || (!triggered && !explicitAudioRequest && /^\[SKIP\]$/i.test(answer.trim()))) {
                     diagnostics.lastStage = 'group_ai_skipped';
                     await celia.sendPresenceUpdate('paused', groupId);
