@@ -1481,11 +1481,14 @@ export default function setupCeliaAIHandler(celia, config) {
             const messageId = message.key?.id;
             if (!chatId || !messageId) continue;
             if (message.key.fromMe) {
-                const selfChatOwner = !chatId.endsWith('@g.us')
-                    && checkIsOwner(chatId, chatId.split('@')[0], message, celia);
-                if (!selfChatOwner || consumeOutboundEcho(celia, message)) continue;
-                diagnostics.lastStage = 'owner_self_dm_received';
-                console.info('[Célia DM] Message du propriétaire reçu dans son propre compte WhatsApp; traitement activé.');
+                if (consumeOutboundEcho(celia, message)) continue;
+                const selfChatOwner = checkIsOwner(chatId, chatId.split('@')[0], message, celia);
+                if (!selfChatOwner) continue;
+                const isSelfGroupMessage = chatId.endsWith('@g.us');
+                diagnostics.lastStage = isSelfGroupMessage ? 'owner_self_group_received' : 'owner_self_dm_received';
+                console.info(isSelfGroupMessage
+                    ? '[Célia groupe] Message manuel du propriétaire reçu depuis son propre compte; traitement activé.'
+                    : '[Célia DM] Message du propriétaire reçu dans son propre compte WhatsApp; traitement activé.');
             }
             const messageInfo = getMessageInfo(message, celia);
             diagnostics.inbound += 1;
