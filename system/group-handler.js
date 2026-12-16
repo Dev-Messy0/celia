@@ -9,6 +9,7 @@ const DB_PATH = path.resolve(__dirname, '../data/groupSetting.json');
 
 // Stockage des warns pour anti-spam et anti-link
 const userActivity = new Map();
+const lastLinkWarnings = new Map();
 
 function loadGroupSettings() {
     try {
@@ -23,12 +24,19 @@ function loadGroupSettings() {
 
 function saveGroupSettings(settings) {
     try {
+        fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
         fs.writeFileSync(DB_PATH, JSON.stringify(settings, null, 2));
         return true;
     } catch (error) {
         console.error('Error saving settings:', error);
         return false;
     }
+}
+
+export function updateGroupSetting(groupId, key, value) {
+    const settings = loadGroupSettings();
+    settings[groupId] = { ...(settings[groupId] || {}), [key]: value };
+    return saveGroupSettings(settings);
 }
 
 // ==================== FONCTION POUR EXTRAIRE LE TEXTE ====================
@@ -107,25 +115,20 @@ async function setupAntiLinkHandler(dvmsy, config = {}) {
                     console.error('Error deleting message:', e);
                 }
 
-                const mode = groupSettings[groupId]?.antilinkMode || 'kick';
-
-                if (mode === 'kick' && currentWarns >= 3) {
-                    try {
-                        await dvmsy.groupParticipantsUpdate(groupId, [senderJidRaw], "remove");
-                        await dvmsy.sendMessage(groupId, {
-                            text: `🔗 @${senderJidRaw.split('@')[0]} a été retiré après trois avertissements pour envoi de liens.`,
-                            mentions: [senderJidRaw]
-                        });
-                        linkWarns.delete(senderJidRaw);
-                    } catch (error) {
-                        console.error('Error removing link spammer:', error);
-                    }
-                } else if (mode === 'warn' || (mode === 'kick' && currentWarns < 3)) {
-                    await dvmsy.sendMessage(groupId, {
-                        text: `⚠️ @${senderJidRaw.split('@')[0]} : lien détecté. Avertissement ${currentWarns}/3.`,
-                        mentions: [senderJidRaw]
-                    });
-                }
+                const replies = [
+                    `@${senderJidRaw.split('@')[0]}, tu peux éviter les liens ici, s’il te plaît ?`,
+                    `Petit rappel @${senderJidRaw.split('@')[0]} : on ne partage pas de liens dans ce groupe.`,
+                    `Je viens de retirer le lien. Merci de ne pas en publier ici, @${senderJidRaw.split('@')[0]}.`,
+                    `@${senderJidRaw.split('@')[0]}, garde le lien pour un autre endroit stp 🙂`,
+                    `On évite les liens dans le groupe, merci @${senderJidRaw.split('@')[0]} !`,
+                    `Désolée, le lien n’est pas autorisé ici. Pense à le retirer la prochaine fois, @${senderJidRaw.split('@')[0]}.`,
+                ];
+                const warningKey = `${groupId}:${senderJidRaw}`;
+                const previous = lastLinkWarnings.get(warningKey);
+                const choices = replies.filter(reply => reply !== previous);
+                const reply = choices[Math.floor(Math.random() * choices.length)] || replies[0];
+                lastLinkWarnings.set(warningKey, reply);
+                await dvmsy.sendMessage(groupId, { text: reply, mentions: [senderJidRaw] });
             }
         } catch (error) {
             console.error('Anti-link error:', error);
@@ -177,7 +180,7 @@ async function setupWelcomeGoodbyeHandler(dvmsy, config = {}) {
                     const username = participantJid.split('@')[0] || 'user';
 
                     // Bienvenue aléatoire, sans image externe.
-                    if (action === 'add' || action === 'invite') {
+                    if ((action === 'add' || action === 'invite') && groupSettings[id]?.welcome !== false) {
                         const welcomes = [
                             `Mbolo @${username}, bienvenue parmi nous 😄`,
                             `Yo @${username} ! bienvenue dans le groupe, cv ?`,
@@ -468,6 +471,7 @@ export default function setupGroupHandlers(dvmsy, config = {}) {
             .map(entry => typeof entry === 'string' ? entry : entry?.phoneNumber || entry?.jid || entry?.id)
             .filter(Boolean);
         if (!jids.length) return;
+        if (loadGroupSettings()[id]?.autoAcceptJoinRequests === false) return;
         try {
             await dvmsy.groupRequestParticipantsUpdate(id, jids, 'approve');
             console.log(`[Join request] ${jids.length} demande(s) acceptée(s) dans ${id}`);

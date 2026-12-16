@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import sharp from 'sharp';
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
 import { checkIsOwner, getGroupInfo, getMessageInfo, getQuotedMessage, getUserPermissions } from './Utils/messageUtils.js';
+import { updateGroupSetting } from './system/group-handler.js';
 
 const promptPath = fileURLToPath(new URL('./system/celia-prompt.txt', import.meta.url));
 const histories = new Map();
@@ -20,7 +21,14 @@ const replyQueues = new Map();
 const lastGroupReactions = new Map();
 const pendingDmFollowups = new Map();
 const dmFollowupTimers = new Map();
+const relationshipCache = new Map();
+const aiUnavailableChats = new Map();
+const seenStatusMessages = new Set();
 const knownOwnMessages = new Set();
+const lastCeliaPhotoByContact = new Map();
+const lastCeliaVideoByContact = new Map();
+const ownOutboundTexts = new WeakMap();
+const patchedSendMessageSockets = new WeakSet();
 // Diagnostic process-local only: counts and stages, never message text or JIDs.
 const diagnostics = global.celiaDiagnostics ||= {
     handlerAttached: 0, events: {}, inbound: 0, readAttempts: 0, readSuccess: 0,
@@ -40,11 +48,21 @@ let geminiKeyCursor = 0;
 
 async function enqueueReply(chatId, task) {
     const previous = replyQueues.get(chatId) || Promise.resolve();
-    const next = previous.catch(() => {}).then(task);
+    const execution = previous.catch(() => {}).then(task);
+    let timeout;
+    const timeoutMs = 120_000;
+    const next = Promise.race([
+        execution,
+        new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error(`Réponse bloquée après ${timeoutMs} ms.`)), timeoutMs);
+            timeout.unref?.();
+        }),
+    ]);
     replyQueues.set(chatId, next);
     try {
         return await next;
     } finally {
+        clearTimeout(timeout);
         if (replyQueues.get(chatId) === next) replyQueues.delete(chatId);
     }
 }
@@ -55,6 +73,61 @@ function limitReplyLength(value, limit = 350) {
     const shortened = answer.slice(0, Math.max(1, limit - 1));
     const boundary = shortened.lastIndexOf(' ');
     return `${shortened.slice(0, boundary > limit * 0.65 ? boundary : shortened.length).trim()}…`;
+}
+
+function correctObviousWritingSlip(value) {
+    return String(value || '')
+        .replace(/\b(je|tu|il|elle|on|nous|vous|ils|elles|le|la|les|un|une|des|de|du|et|mais|que|qui|est|suis|a|à)\s+\1\b/giu, '$1')
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/\s+([,;:!?])/g, '$1')
+        .replace(/([!?.,])\1{2,}/g, '$1$1')
+        .trim();
+}
+
+async function editIfObviousWritingSlip(celia, chatId, sentMessage, text) {
+    const corrected = correctObviousWritingSlip(text);
+    if (corrected === String(text || '').trim() || !sentMessage?.key?.id) return corrected;
+    try {
+        await new Promise(resolve => setTimeout(resolve, 900));
+        await celia.sendMessage(chatId, { text: corrected, edit: sentMessage.key });
+    } catch (error) {
+        console.warn('[Célia] Correction du message impossible:', error.message);
+    }
+    return corrected;
+}
+
+function isGeminiServiceError(error) {
+    return /Gemini|modèle Gemini|cl[eé] Gemini|429|RESOURCE_EXHAUSTED|quota/i.test(String(error?.message || error));
+}
+
+async function notifyAiUnavailable(celia, chatId, message) {
+    const now = Date.now();
+    const previous = aiUnavailableChats.get(chatId);
+    if (previous && now - previous.lastNoticeAt < 15 * 60 * 1000) return;
+    const notices = [
+        'Oups, je n’arrive pas à répondre là. Je reviens dès que ça remarche.',
+        'Ça bloque de mon côté pour le moment. Je te réponds dès que c’est reparti.',
+        'Je n’arrive pas à envoyer ma réponse maintenant. Je reprends dès que ça fonctionne.',
+    ];
+    const choices = notices.filter(text => text !== previous?.notice);
+    const notice = choices[Math.floor(Math.random() * choices.length)];
+    aiUnavailableChats.set(chatId, { since: previous?.since || now, lastNoticeAt: now, notice });
+    if (aiUnavailableChats.size > 2000) aiUnavailableChats.delete(aiUnavailableChats.keys().next().value);
+    await celia.sendMessage(chatId, { text: notice }, message ? { quoted: message } : {}).catch(() => {});
+}
+
+async function notifyAiRecovered(celia) {
+    if (!aiUnavailableChats.size) return;
+    const notices = [
+        'C’est reparti, je peux te répondre maintenant.',
+        'Ça fonctionne à nouveau. Je reprends ton message.',
+        'Ouf, c’est revenu. Je te réponds.',
+    ];
+    const chats = [...aiUnavailableChats.keys()];
+    aiUnavailableChats.clear();
+    for (const chatId of chats) {
+        await celia.sendMessage(chatId, { text: notices[Math.floor(Math.random() * notices.length)] }).catch(() => {});
+    }
 }
 
 function getGeminiApiKeys(config) {
@@ -211,6 +284,53 @@ function normalizeJid(jid = '') {
     return value && !value.includes('@') ? `${value}@s.whatsapp.net` : value;
 }
 
+function normalizeEchoText(value) {
+    return String(value || '').toLocaleLowerCase('fr').normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function trackOutboundText(celia, jid, content) {
+    const text = normalizeEchoText(content?.text || content?.caption || '');
+    const mediaKind = ['image', 'video', 'audio', 'sticker', 'document'].find(kind => content?.[kind] != null) || '';
+    if (!text && !mediaKind) return null;
+    let outbound = ownOutboundTexts.get(celia);
+    if (!outbound) {
+        outbound = [];
+        ownOutboundTexts.set(celia, outbound);
+    }
+    const entry = { jid: normalizeJid(jid), text, mediaKind, expiresAt: Date.now() + 2 * 60 * 1000 };
+    outbound.push(entry);
+    if (outbound.length > 500) outbound.splice(0, outbound.length - 500);
+    return entry;
+}
+
+function consumeOutboundEcho(celia, message) {
+    const outbound = ownOutboundTexts.get(celia);
+    if (!outbound?.length) return false;
+    const candidates = [message.key?.remoteJid, message.key?.remoteJidAlt, message.key?.participant, message.key?.participantAlt]
+        .filter(Boolean).map(normalizeJid);
+    const content = unwrapMessage(message.message);
+    const text = normalizeEchoText(content.conversation || content.extendedTextMessage?.text
+        || content.imageMessage?.caption || content.videoMessage?.caption || content.documentMessage?.caption || '');
+    const mediaKind = ['image', 'video', 'audio', 'sticker', 'document']
+        .find(kind => content[`${kind}Message`] != null) || '';
+    if (!text && !mediaKind) return false;
+    const now = Date.now();
+    for (let index = outbound.length - 1; index >= 0; index--) {
+        const item = outbound[index];
+        if (item.expiresAt <= now) {
+            outbound.splice(index, 1);
+            continue;
+        }
+        if (((text && item.text === text) || (!text && item.mediaKind === mediaKind))
+            && candidates.includes(item.jid)) {
+            outbound.splice(index, 1);
+            return true;
+        }
+    }
+    return false;
+}
+
 function getContext(message) {
     const content = unwrapMessage(message.message);
     const context = Object.values(content).find(value => value && typeof value === 'object' && value.contextInfo)?.contextInfo || {};
@@ -233,7 +353,8 @@ function isTriggered(message, text, botJids) {
 }
 
 function isExplicitAudioReplyRequest(text) {
-    return /\b(?:envoie(?:-moi|\s+)?|envoyer|fais(?:-moi|\s+)?|faire|r[eé]ponds?|r[eé]pondre|parle|parler|dis(?:-moi|\s+)?|donne(?:-moi|\s+)?)\b[\s\S]{0,55}\b(?:un\s+)?(?:audio|vocal|message\s+vocal|note\s+vocale)\b/i.test(text)
+    const request = /\b(?:envoie(?:-moi|\s+)?|envoyer|fais(?:-moi|\s+)?|faire|r[eé]ponds?|r[eé]pondre|parle|parler|dis(?:-moi|\s+)?|donne(?:-moi|\s+)?|veux|voudrais|peux-tu|pourrais-tu|j'aimerais)\b[\s\S]{0,65}\b(?:un\s+)?(?:audio|vocal|message\s+vocal|note\s+vocale)\b/i;
+    return request.test(text)
         || /\b(?:r[eé]ponds?|parle|dis)\b[\s\S]{0,40}\b(?:en\s+audio|en\s+vocal|vocalement)\b/i.test(text);
 }
 
@@ -286,6 +407,9 @@ function getReactionForMessage(text = '') {
     if (/\b(merci|je te remercie|trop gentil|trop gentille)\b/.test(value)) return '🙏';
     if (/\b(je t'aime|je t’adore|je t'adore|tu me manques)\b/.test(value)) return '❤️';
     if (/\b(mdr|ptdr|lol|hilarant|trop drôle|trop drole)\b/.test(value) || /😂|🤣/.test(value)) return '😂';
+    if (/\b(oui|exactement|c'est vrai|tu as raison|je confirme|bonne idée|bonne idee)\b/.test(value)) return '👍';
+    if (/\b(attends?|je regarde|je vérifie|je verifie|sérieux|serieux|vraiment)\b/.test(value)) return '👀';
+    if (/\b(fatigué|fatiguee|dur|journée difficile|journee difficile|ça va aller|ca va aller)\b/.test(value)) return '🫶';
     return '';
 }
 
@@ -295,7 +419,7 @@ function maybeReactToMessage(celia, chatId, message, text, senderKey, config) {
     const reactionKey = `${chatId}:${senderKey}`;
     const cooldown = config.GROUP_REACTION_COOLDOWN_MS ?? 15000;
     if (Date.now() - (lastGroupReactions.get(reactionKey) || 0) < cooldown
-        || Math.random() >= (config.GROUP_REACTION_CHANCE ?? 0.16)) return;
+        || Math.random() >= (config.GROUP_REACTION_CHANCE ?? 0.34)) return;
     lastGroupReactions.set(reactionKey, Date.now());
     celia.sendMessage(chatId, { react: { text: reaction, key: message.key } })
         .catch(error => console.error('[Célia] Réaction impossible:', error.message));
@@ -356,7 +480,13 @@ function normalizeConversationHistory(history) {
             const text = part.text.trim().slice(0, MEMORY_MAX_CHARS);
             return text ? [{ text }] : [];
         });
-        return parts.length ? [{ role: item.role, parts }] : [];
+        return parts.length ? [{
+            role: item.role,
+            parts,
+            ...(typeof item.senderJid === 'string' ? { senderJid: normalizeJid(item.senderJid) } : {}),
+            ...(typeof item.mediaRef === 'string' ? { mediaRef: item.mediaRef } : {}),
+            ...(typeof item.mediaType === 'string' ? { mediaType: item.mediaType } : {}),
+        }] : [];
     });
 }
 
@@ -388,6 +518,55 @@ async function saveConversationHistory(historyKey, history) {
     } finally {
         if (memoryWriteQueues.get(historyKey) === next) memoryWriteQueues.delete(historyKey);
     }
+}
+
+function scheduleMediaMemoryRedaction(historyKey, mediaRef, speaker, mediaType) {
+    if (!mediaRef) return;
+    const timer = setTimeout(async () => {
+        try {
+            const history = await loadConversationHistory(historyKey);
+            const index = history.findIndex(turn => turn.mediaRef === mediaRef);
+            if (index < 0) return;
+            const previous = history[index];
+            history[index] = {
+                role: previous.role,
+                ...(previous.senderJid ? { senderJid: previous.senderJid } : {}),
+                parts: [{ text: `${speaker}: [a envoyé un média ${mediaType}; contenu retiré de la mémoire après 30 secondes]` }],
+            };
+            await saveConversationHistory(historyKey, history);
+        } catch (error) {
+            console.warn('[Célia mémoire] Nettoyage du média impossible:', error.message);
+        }
+    }, 30_000);
+    timer.unref?.();
+}
+
+function relationshipFilePath(jid) {
+    const digest = createHash('sha256').update(normalizeJid(jid)).digest('hex');
+    return fileURLToPath(new URL(`./data/relationships/${digest}.json`, import.meta.url));
+}
+
+async function updateRelationshipMemory(jid, text) {
+    const contact = normalizeJid(jid || '');
+    if (!contact) return { level: 0, context: '' };
+    const message = String(text || '').toLocaleLowerCase('fr');
+    const kind = /\b(merci|t'es gentil|tu es gentil|tu es adorable|je t'appr[eé]cie|tu m'as aid[eé]|tu assures|tu me fais rire|prends soin de toi)\b/.test(message)
+        ? 1
+        : /\b(tais-toi|ferme-la|idiot|stupide|d[eé]gage|je te d[eé]teste|sale)\b/.test(message) ? -1 : 0;
+    let memory = relationshipCache.get(contact);
+    if (!memory) memory = await readJsonFile(relationshipFilePath(contact), { level: 0, updatedAt: 0 });
+    const level = kind ? Math.max(0, Math.min(5, Number(memory.level || 0) + kind)) : Number(memory.level || 0);
+    if (kind) {
+        memory = { level, updatedAt: Date.now() };
+        await writeJsonFile(relationshipFilePath(contact), memory).catch(error => {
+            console.warn('[Célia mémoire] Relation non sauvegardée:', error.message);
+        });
+    }
+    relationshipCache.set(contact, memory);
+    const context = level >= 4 ? 'Vous êtes devenus proches au fil de vos échanges. Reste affectueuse sans être envahissante.'
+        : level >= 2 ? 'Vous avez déjà une bonne entente. Garde un ton familier et chaleureux.'
+            : level === 1 ? 'Vous commencez à bien vous entendre. Reste ouverte et naturelle.' : '';
+    return { level, context };
 }
 
 function addStatusContact(contacts, contact) {
@@ -425,16 +604,31 @@ async function makeStatusCard(text) {
 
 async function publishDailyStatus(celia, config, contacts) {
     if (config.DAILY_STATUS_ENABLED === false || !contacts.size) return;
+    if (statusPublishing.has(celia)) return;
+    statusPublishing.add(celia);
+    try {
     const now = new Date();
     const timeZone = config.DAILY_STATUS_TIME_ZONE || 'Africa/Libreville';
     const day = todayInTimeZone(timeZone);
-    const hourParts = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', hourCycle: 'h23' }).formatToParts(now);
-    const hour = Number(hourParts.find(part => part.type === 'hour')?.value || 0);
-    if (hour < (config.DAILY_STATUS_HOUR ?? 10)) return;
+    const clockParts = new Intl.DateTimeFormat('en-GB', {
+        timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).formatToParts(now);
+    const hour = Number(clockParts.find(part => part.type === 'hour')?.value || 0);
+    const minute = Number(clockParts.find(part => part.type === 'minute')?.value || 0);
+    const hours = [...new Set((config.DAILY_STATUS_HOURS || [config.DAILY_STATUS_HOUR ?? 10])
+        .map(Number).filter(value => Number.isInteger(value) && value >= 0 && value <= 23))].sort((a, b) => a - b);
+    if (!hours.length) return;
 
     const state = await readJsonFile(statusStatePath, {});
     const accountId = normalizeJid(celia.user?.id || celia.user?.phoneNumber || 'unknown');
-    if (state[accountId] === day) return;
+    const previous = state[accountId];
+    const todayState = typeof previous === 'object' && previous?.day === day
+        ? previous
+        : { day, slots: previous === day ? [0] : [] };
+    const postedSlots = new Set(Array.isArray(todayState.slots) ? todayState.slots : []);
+    const dueSlot = hours.findIndex((slotHour, index) => !postedSlots.has(index)
+        && (hour > slotHour || (hour === slotHour && minute >= 0)));
+    if (dueSlot < 0) return;
 
     promptPromiseStatus ||= readFile(promptPath, 'utf8');
     const prompt = await promptPromiseStatus;
@@ -449,9 +643,9 @@ async function publishDailyStatus(celia, config, contacts) {
 
     const statusJidList = [...contacts].filter(jid => jid !== accountId);
     if (!statusJidList.length) return;
-    // One status per local day; alternate between text and image-with-caption.
+    // Alternate text and image stories across the five daily publishing slots.
     const dayNumber = Number(day.replaceAll('-', ''));
-    if (dayNumber % 2 === 0) {
+    if ((dayNumber + dueSlot) % 2 === 0) {
         await celia.sendMessage('status@broadcast', {
             image: await makeStatusCard(phrase),
             mimetype: 'image/png',
@@ -465,13 +659,18 @@ async function publishDailyStatus(celia, config, contacts) {
             font: 2,
         });
     }
-    state[accountId] = day;
+    todayState.slots = [...postedSlots, dueSlot];
+    state[accountId] = todayState;
     await writeJsonFile(statusStatePath, state);
-    console.info(`[Célia statut] Story quotidienne publiée pour ${day}.`);
+    console.info(`[Célia statut] Story ${dueSlot + 1}/${hours.length} publiée pour ${day}.`);
+    } finally {
+        statusPublishing.delete(celia);
+    }
 }
 
 let promptPromiseStatus;
 const statusTimers = new WeakMap();
+const statusPublishing = new WeakSet();
 
 async function getRegistrations() {
     registrationsPromise ||= readFile(registrationsPath, 'utf8')
@@ -529,6 +728,28 @@ function isMultipleCeliaPhotosRequest(text) {
         || /\b(?:2|3|4|5|plusieurs)\s+(?:photo|image|selfie)/i.test(text);
 }
 
+function shufflePhotoPaths(photoPaths) {
+    const shuffled = [...photoPaths];
+    for (let index = shuffled.length - 1; index > 0; index--) {
+        const swapIndex = Math.floor(Math.random() * (index + 1));
+        [shuffled[index], shuffled[swapIndex]] = [shuffled[swapIndex], shuffled[index]];
+    }
+    return shuffled;
+}
+
+function chooseCeliaPhoto(photoPaths, contactJid) {
+    const previous = lastCeliaPhotoByContact.get(contactJid);
+    const alternatives = photoPaths.filter(photoPath => photoPath !== previous);
+    const choices = alternatives.length ? alternatives : photoPaths;
+    const chosen = choices[Math.floor(Math.random() * choices.length)];
+    if (chosen) lastCeliaPhotoByContact.set(contactJid, chosen);
+    if (lastCeliaPhotoByContact.size > 2000) {
+        const oldestContact = lastCeliaPhotoByContact.keys().next().value;
+        lastCeliaPhotoByContact.delete(oldestContact);
+    }
+    return chosen;
+}
+
 async function getCeliaPhotos(config) {
     const baseDir = path.dirname(fileURLToPath(import.meta.url));
     const configured = Array.isArray(config.CELIA_PHOTO_PATHS) && config.CELIA_PHOTO_PATHS.length
@@ -545,6 +766,65 @@ async function getCeliaPhotos(config) {
         if (error.code !== 'ENOENT') throw error;
     }
     return [...new Set([...configured.map(file => path.resolve(baseDir, file)), ...extraPhotos])];
+}
+
+async function getCeliaVideos(config) {
+    const baseDir = path.dirname(fileURLToPath(import.meta.url));
+    const videosDir = path.resolve(baseDir, config.CELIA_VIDEOS_DIR || 'media/celia-videos');
+    let videos = [];
+    try {
+        videos = (await readdir(videosDir, { withFileTypes: true }))
+            .filter(entry => entry.isFile() && /\.(?:mp4|mov|webm)$/i.test(entry.name))
+            .map(entry => path.join(videosDir, entry.name))
+            .sort((a, b) => a.localeCompare(b));
+    } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+    }
+    if (!videos.length && config.CELIA_VIDEO_PATH) {
+        const fallback = path.resolve(baseDir, config.CELIA_VIDEO_PATH);
+        try { await readFile(fallback); videos.push(fallback); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    return videos;
+}
+
+function chooseRandomMediaPath(paths, previousByContact, contactJid) {
+    if (!paths.length) return null;
+    const previous = previousByContact.get(contactJid);
+    const options = paths.length > 1 ? paths.filter(item => item !== previous) : paths;
+    const chosen = options[Math.floor(Math.random() * options.length)];
+    if (contactJid) previousByContact.set(contactJid, chosen);
+    return chosen;
+}
+
+async function sendCeliaPhoto(celia, chatId, message, config, contactJid, multiple = false) {
+    const photos = await getCeliaPhotos(config);
+    const selected = multiple ? shufflePhotoPaths(photos) : [chooseRandomMediaPath(photos, lastCeliaPhotoByContact, contactJid)].filter(Boolean);
+    let sent = 0;
+    for (const photoPath of selected) {
+        const photo = await readFile(photoPath);
+        const extension = path.extname(photoPath).toLowerCase();
+        await celia.sendMessage(chatId, {
+            image: photo,
+            mimetype: extension === '.png' ? 'image/png' : extension === '.webp' ? 'image/webp' : 'image/jpeg',
+        }, sent === 0 && message ? { quoted: message } : {});
+        sent++;
+    }
+    if (!sent) await celia.sendMessage(chatId, { text: 'Je n’ai pas de photo configurée pour le moment.' }, message ? { quoted: message } : {});
+}
+
+async function sendCeliaVideo(celia, chatId, message, config, contactJid) {
+    const videos = await getCeliaVideos(config);
+    const videoPath = chooseRandomMediaPath(videos, lastCeliaVideoByContact, contactJid);
+    if (!videoPath) {
+        await celia.sendMessage(chatId, { text: 'Je n’ai pas de vidéo configurée pour le moment.' }, message ? { quoted: message } : {});
+        return;
+    }
+    const extension = path.extname(videoPath).toLowerCase();
+    await celia.sendMessage(chatId, {
+        video: await readFile(videoPath),
+        mimetype: extension === '.webm' ? 'video/webm' : extension === '.mov' ? 'video/quicktime' : 'video/mp4',
+    }, message ? { quoted: message } : {});
 }
 
 function hasBusyCommitment(text) {
@@ -566,73 +846,120 @@ async function generateReply(prompt, history, speaker, messageText, config) {
         throw new Error('Clé Gemini absente de la configuration.');
     }
 
-    const model = config.GEMINI_MODEL;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30000);
-    try {
-        const response = await fetchWithGeminiKeyFallback(
-            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-            {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({
-                    systemInstruction: { parts: [{ text: `${prompt}\n\nCONTINUITÉ DE CONVERSATION — PRIORITÉ\nL’historique ci-dessous est le fil de la conversation, dans l’ordre. Les messages de l’utilisateur et tes réponses précédentes sont distincts : ne confonds jamais qui a dit quoi. Avant d’écrire, identifie mentalement le sujet en cours, la dernière question posée, ce que la personne attend et les éléments déjà établis. Réponds précisément au dernier message en tenant compte de ce contexte, même s’il est très court (« oui », « pourquoi ? », « et après ? »). Reste sur le sujet déjà engagé tant que la personne ne l’a pas changé ou terminé. Ne lance pas un nouveau sujet, ne réponds pas à côté, ne répète pas une réponse déjà donnée et ne prétends pas qu’une étape est faite si elle ne l’est pas. Si la personne reprend un sujet après une pause, repars des derniers échanges pertinents au lieu de recommencer la conversation. Ne contredis pas les informations établies; si tu as fait une erreur, corrige-la simplement. Si une référence reste vraiment ambiguë malgré l’historique, pose une seule question courte plutôt que d’inventer.` }] },
-                    contents: [
-                        ...history,
-                        { role: 'user', parts: [{ text: `${speaker}: ${messageText}` }] },
-                    ],
-                    generationConfig: { maxOutputTokens: 220, temperature: 0.9 },
-                }),
-                signal: controller.signal,
-            },
-            config,
-        );
-        if (!response.ok) {
-            console.error(`[Célia IA] Gemini HTTP ${response.status}`);
-            throw new Error(`Gemini HTTP ${response.status}`);
+    // Les quotas Gemini sont appliqués par projet et par modèle, pas par clé.
+    // Si le modèle principal est limité, basculer vers un modèle actuellement
+    // disponible évite de laisser le message sans réponse.
+    const models = [...new Set([
+        config.GEMINI_MODEL,
+        ...(Array.isArray(config.GEMINI_MODEL_FALLBACKS)
+            ? config.GEMINI_MODEL_FALLBACKS
+            : ['gemini-3.1-flash-lite', 'gemini-3.8-flash']),
+    ].filter(Boolean))];
+    const contextHistory = history.slice(-20);
+    const currentTime = new Intl.DateTimeFormat('fr-GA', {
+        dateStyle: 'full', timeStyle: 'short', timeZone: config.TIME_ZONE || 'Africa/Libreville',
+    }).format(new Date());
+    const currentEventsRequest = /\bactualit[eé]s?\b|\b(?:quoi de neuf|nouvelles? du jour|infos? (?:du jour|r[eé]centes?)|derni[eè]res? nouvelles?|ce qui se passe dans le monde|[eé]v[eé]nements? r[eé]cents?)\b/i.test(messageText);
+    const recentAssistantReplies = history.filter(item => item?.role === 'model')
+        .slice(-5).flatMap(item => item.parts || [])
+        .map(part => String(part?.text || '').trim().slice(0, 180)).filter(Boolean);
+    const repetitionNote = recentAssistantReplies.length
+        ? `\n\nÉVITE LES RÉPÉTITIONS\nTes réponses récentes étaient :\n${recentAssistantReplies.map(reply => `- ${reply}`).join('\n')}\nN’en reprends pas les débuts ni les formules. Réponds d’abord au fond du dernier message; varie le vocabulaire naturellement, sans remplacer une réponse précise par une paraphrase vague.`
+        : '\n\nÉVITE LES RÉPÉTITIONS\nRéponds directement au dernier message et varie tes formulations. N’ajoute pas de phrase passe-partout si elle n’apporte rien.';
+    let lastError;
+    for (const model of models) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 10_000);
+        try {
+            const response = await fetchWithGeminiKeyFallback(
+                `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+                {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({
+                        systemInstruction: { parts: [{ text: `${prompt}\n\nDATE ET HEURE ACTUELLES\nNous sommes le ${currentTime} (fuseau Africa/Libreville). Utilise cette date pour comprendre « aujourd’hui », les échéances et les anniversaires. Ne prétends pas connaître une actualité récente sans vérification.${currentEventsRequest ? '\nLa demande porte sur des informations récentes : vérifie-les avec la recherche Google activée pour cette requête. Reste brève et cite au moins une source consultée.' : ''}\n\nCONTINUITÉ DE CONVERSATION — PRIORITÉ\nL’historique ci-dessous est le fil de la conversation, dans l’ordre. Les messages de l’utilisateur et tes réponses précédentes sont distincts : ne confonds jamais qui a dit quoi. Avant d’écrire, identifie mentalement le sujet en cours, la dernière question posée, ce que la personne attend et les éléments déjà établis. Réponds précisément au dernier message en tenant compte de ce contexte, même s’il est très court (« oui », « pourquoi ? », « et après ? »). Reste sur le sujet déjà engagé tant que la personne ne l’a pas changé ou terminé. Ne lance pas un nouveau sujet, ne réponds pas à côté, ne répète pas une réponse déjà donnée et ne prétends pas qu’une étape est faite si elle ne l’est pas. Si la personne reprend un sujet après une pause, repars des derniers échanges pertinents au lieu de recommencer la conversation. Ne contredis pas les informations établies; si tu as fait une erreur, corrige-la simplement. Si une référence reste vraiment ambiguë malgré l’historique, pose une seule question courte plutôt que d’inventer.${repetitionNote}` }] },
+                        contents: [
+                            ...contextHistory,
+                            { role: 'user', parts: [{ text: `${speaker}: ${messageText}` }] },
+                        ],
+                        ...(currentEventsRequest && config.GEMINI_SEARCH_CURRENT_EVENTS !== false ? { tools: [{ google_search: {} }] } : {}),
+                        generationConfig: { maxOutputTokens: 220, temperature: 0.7 },
+                    }),
+                    signal: controller.signal,
+                },
+                config,
+            );
+            if (!response.ok) {
+                const details = (await response.text()).slice(0, 220);
+                lastError = new Error(`Gemini ${model} HTTP ${response.status}${details ? `: ${details}` : ''}`);
+                console.warn(`[Célia IA] ${model} HTTP ${response.status}; bascule vers le modèle de secours.`);
+                if (![404, 429, 500, 502, 503, 504].includes(response.status)) break;
+                continue;
+            }
+            const result = await response.json();
+            const answer = result.candidates?.[0]?.content?.parts
+                ?.map(part => part.text || '')
+                .join('')
+                .trim() || null;
+            if (answer) {
+                if (currentEventsRequest && config.GEMINI_SEARCH_CURRENT_EVENTS !== false) {
+                    const chunks = result.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+                    const source = chunks.find(chunk => chunk.web?.uri)?.web;
+                    if (source?.uri) return `${answer}\nSource : ${source.title || source.uri} — ${source.uri}`;
+                }
+                return answer;
+            }
+            lastError = new Error(`Gemini ${model} a renvoyé une réponse vide.`);
+        } catch (error) {
+            lastError = new Error(`Gemini ${model} indisponible: ${error.message}`);
+            console.warn(`[Célia IA] ${model} indisponible; essai du modèle de secours.`);
+        } finally {
+            clearTimeout(timeout);
         }
-        const result = await response.json();
-        const answer = result.candidates?.[0]?.content?.parts
-            ?.map(part => part.text || '')
-            .join('')
-            .trim() || null;
-        if (!answer) throw new Error('Gemini a renvoyé une réponse vide.');
-        return answer;
-    } finally {
-        clearTimeout(timeout);
     }
+    throw lastError || new Error('Aucun modèle Gemini disponible.');
 }
 
 async function transcribeAudio(audio, mimeType, config) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), config.AUDIO_TRANSCRIBE_TIMEOUT_MS || 60000);
-    try {
-        const response = await fetchWithGeminiKeyFallback(
-            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.GEMINI_TRANSCRIBE_MODEL || config.GEMINI_MODEL)}:generateContent`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-                contents: [{ role: 'user', parts: [
-                    { text: 'Écoute attentivement cette note vocale WhatsApp. Transcris fidèlement les paroles en français, en conservant les noms propres et les expressions. Réponds uniquement par la transcription, sans commentaire.' },
-                    { inline_data: { mime_type: mimeType || 'audio/ogg', data: audio.toString('base64') } },
-                ] }],
-                generationConfig: { maxOutputTokens: 1200, temperature: 0.1 },
-            }),
-            signal: controller.signal,
-        }, config);
-        if (!response.ok) {
-            const detail = (await response.text()).slice(0, 500);
-            console.error(`[Célia transcription] Gemini HTTP ${response.status}: ${detail}`);
-            return '';
+    const models = [...new Set([
+        config.GEMINI_TRANSCRIBE_MODEL,
+        config.GEMINI_MODEL,
+        'gemini-3.5-flash-lite',
+    ].filter(Boolean))];
+    for (const model of models) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), config.AUDIO_TRANSCRIBE_TIMEOUT_MS || 60000);
+        try {
+            const response = await fetchWithGeminiKeyFallback(
+                `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({
+                        contents: [{ role: 'user', parts: [
+                            { text: 'Écoute attentivement cette note vocale WhatsApp. Transcris fidèlement toutes les paroles audibles en français, en gardant les noms et expressions. Si le message est dans une autre langue, transcris-le dans sa langue d’origine. Réponds uniquement avec les paroles entendues.' },
+                            { inline_data: { mime_type: mimeType || 'audio/ogg', data: audio.toString('base64') } },
+                        ] }],
+                        generationConfig: { maxOutputTokens: 1200, temperature: 0.1 },
+                    }),
+                    signal: controller.signal,
+                }, config);
+            if (!response.ok) {
+                const detail = (await response.text()).slice(0, 300);
+                console.error(`[Célia transcription] ${model} HTTP ${response.status}: ${detail}`);
+                continue;
+            }
+            const result = await response.json();
+            const transcript = result.candidates?.[0]?.content?.parts
+                ?.map(part => part.text || '').join(' ').trim() || '';
+            if (transcript) return transcript;
+            console.warn(`[Célia transcription] ${model} a renvoyé une transcription vide; essai du modèle suivant.`);
+        } catch (error) {
+            console.error(`[Célia transcription] Échec de ${model}:`, error.message);
+        } finally {
+            clearTimeout(timeout);
         }
-        const result = await response.json();
-        const transcript = result.candidates?.[0]?.content?.parts
-            ?.map(part => part.text || '').join(' ').trim() || '';
-        if (!transcript) console.warn('[Célia transcription] Gemini a reçu l’audio mais n’a renvoyé aucune transcription.');
-        return transcript;
-    } finally {
-        clearTimeout(timeout);
     }
+    return '';
 }
 
 async function describeImage(image, mimeType, caption, config) {
@@ -659,8 +986,88 @@ async function describeImage(image, mimeType, caption, config) {
     return result.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim() || '';
 }
 
+function runFfmpegBuffer(input, args, maxOutputBytes = 12 * 1024 * 1024) {
+    return new Promise((resolve, reject) => {
+        const ffmpeg = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', ...args]);
+        const chunks = [];
+        let outputBytes = 0;
+        const timeout = setTimeout(() => {
+            ffmpeg.kill('SIGKILL');
+            reject(new Error('La conversion vidéo a dépassé le délai autorisé.'));
+        }, 20_000);
+        ffmpeg.stdout.on('data', chunk => {
+            outputBytes += chunk.length;
+            if (outputBytes > maxOutputBytes) {
+                ffmpeg.kill('SIGKILL');
+                return;
+            }
+            chunks.push(chunk);
+        });
+        ffmpeg.stderr.on('data', () => {});
+        ffmpeg.on('error', error => {
+            clearTimeout(timeout);
+            reject(error);
+        });
+        ffmpeg.on('close', code => {
+            clearTimeout(timeout);
+            if (outputBytes > maxOutputBytes) return reject(new Error('Le GIF généré est trop volumineux.'));
+            if (code !== 0) return reject(new Error(`La conversion vidéo a échoué (ffmpeg ${code}).`));
+            resolve(Buffer.concat(chunks));
+        });
+        ffmpeg.stdin.on('error', () => {});
+        ffmpeg.stdin.end(input);
+    });
+}
+
+async function analyzeShortVideo(celia, message, videoMessage, config, caption = '') {
+    const maxSeconds = Math.min(6, Number(config.MAX_ANALYZED_VIDEO_SECONDS) || 6);
+    const duration = Number(videoMessage?.seconds || 0);
+    if (duration > maxSeconds) return { tooLong: true, description: '' };
+    const video = await downloadMediaMessage(message, 'buffer', {}, {
+        logger: console,
+        reuploadRequest: celia.updateMediaMessage,
+    });
+    if (!video?.length || video.length > (config.MAX_VIDEO_INPUT_BYTES || 20 * 1024 * 1024)) {
+        throw new Error('Vidéo vide ou trop volumineuse.');
+    }
+    const gif = await runFfmpegBuffer(video, [
+        '-t', String(maxSeconds), '-vf', 'fps=2,scale=256:-1:flags=lanczos',
+        '-loop', '0', '-f', 'gif', 'pipe:1',
+    ]);
+    const metadata = await sharp(gif, { animated: true }).metadata();
+    const frames = Math.max(1, Math.min(12, Number(metadata.pages) || 1));
+    const columns = 4;
+    const tileWidth = 256;
+    const tileHeight = 192;
+    const tiles = [];
+    for (let index = 0; index < frames; index++) {
+        const frame = await sharp(gif, { page: index })
+            .resize(tileWidth, tileHeight, { fit: 'contain', background: '#111111' })
+            .jpeg({ quality: 78 }).toBuffer();
+        tiles.push({ input: frame, left: (index % columns) * tileWidth, top: Math.floor(index / columns) * tileHeight });
+    }
+    const sheet = await sharp({
+        create: { width: columns * tileWidth, height: Math.ceil(frames / columns) * tileHeight, channels: 3, background: '#111111' },
+    }).composite(tiles).png().toBuffer();
+    const description = await describeImage(sheet, 'image/png',
+        `Planche chronologique extraite d’une vidéo de ${duration || maxSeconds} secondes. ${caption || ''}`, config);
+    return { tooLong: false, description, gifBytes: gif.length };
+}
+
 function adminIntent(text) {
     const value = text.toLocaleLowerCase('fr');
+    if (/(arr[eê]te|stop|d[eé]sactive|coupe).{0,35}(souhait|dire|message de )?bienvenue|ne (dis|souhaite) plus bienvenue/.test(value)) return 'welcome-off';
+    if (/(active|reprends?|recommence|remets?).{0,35}bienvenue|recommence [aà] souhaiter la bienvenue/.test(value)) return 'welcome-on';
+    if (/(arr[eê]te|stop|d[eé]sactive|coupe).{0,35}(anti.?lien|liens? dans le groupe)|autorise.{0,30}liens?/.test(value)) return 'antilink-off';
+    if (/(active|mets|remets?).{0,35}anti.?lien|bloque.{0,25}liens?/.test(value)) return 'antilink-on';
+    if (/(arr[eê]te|stop|refuse|d[eé]sactive).{0,45}(demande|requ[eê]te).{0,25}(groupe|entrer)|n'accepte plus.{0,35}demande/.test(value)) return 'join-requests-off';
+    if (/(accepte|valide|approuve|active).{0,45}(demande|requ[eê]te).{0,25}(groupe|entrer)|accepte.{0,30}rejoindre le groupe/.test(value)) return 'join-requests-on';
+    if (/\b(ferme|verrouille|cl[oô]ture)\b/.test(value) && /\b(groupe|discussion)\b/.test(value)) return 'close';
+    if (/\b(ouvre|d[eé]verrouille|rouvre)\b/.test(value) && /\b(groupe|discussion)\b/.test(value)) return 'open';
+    if (/\b(infos?|informations|description|membres)\b/.test(value) && /\b(groupe|discussion)\b/.test(value)) return 'group-info';
+    if (/(renouvelle|r[eé]initialise|change|r[eé]voque).{0,35}(lien|invitation)/.test(value)) return 'new-link';
+    if (/(mentionne|identifie|tag(?:ue)?).{0,35}(tout le monde|tous les membres|tout le groupe)|(?:tout le monde|tous les membres).{0,25}(mentionne|identifie|tag)/.test(value)) return 'tag-all';
+    if (/^(?:@?C[eé]lia[, ]*)?(?:cache|masque|mentionne discr[eè]tement).{0,35}(tout le monde|tout le groupe|les membres)/i.test(String(text || '').trim())) return 'hide-tag';
     if (/\b(lien|invitation)\b/.test(value) && /\b(groupe|partage|envoi|invite)\b/.test(value)) return 'invite';
     if (/\b(retire|enl[eè]ve|supprime|d[eé]met)\b/.test(value) && /\b(admin|administrat\w*|droits? d['’ ]?admin)\b/.test(value)) return 'demote';
     if (/\b(promouv\w*|nomm\w*|passe\w*|ajoute\w*)\b/.test(value) && /\b(admin|administrat\w*)\b/.test(value)) return 'promote';
@@ -711,9 +1118,59 @@ async function handleAdminIntent(celia, message, text, botJid) {
         }, { quoted: message });
         return true;
     }
+    const toggles = {
+        'welcome-off': ['welcome', false, ['D’accord, j’arrête les messages de bienvenue ici.', 'Compris, je ne souhaiterai plus la bienvenue aux nouveaux dans ce groupe.', 'C’est noté, je coupe les messages de bienvenue.']],
+        'welcome-on': ['welcome', true, ['C’est reparti, je souhaiterai la bienvenue aux nouveaux.', 'Compris, je remets les messages de bienvenue.', 'D’accord, les nouveaux auront de nouveau un petit accueil.']],
+        'antilink-off': ['antilink', false, ['C’est noté, je laisse passer les liens.', 'D’accord, je désactive la suppression des liens dans ce groupe.', 'Compris, je ne retirerai plus les liens ici.']],
+        'antilink-on': ['antilink', true, ['C’est activé : je retirerai les liens et je rappellerai la règle au besoin.', 'Compris, je bloque les liens dans ce groupe.', 'D’accord, je supprime les liens publiés ici et je le signalerai.']],
+        'join-requests-off': ['autoAcceptJoinRequests', false, ['D’accord, je ne validerai plus automatiquement les demandes.', 'C’est noté, les demandes d’accès ne seront plus acceptées automatiquement.', 'Compris, j’arrête l’acceptation automatique.']],
+        'join-requests-on': ['autoAcceptJoinRequests', true, ['C’est activé, j’accepterai automatiquement les demandes pour rejoindre le groupe.', 'D’accord, je validerai les demandes d’accès automatiquement.', 'Compris, je m’occupe des demandes pour entrer dans le groupe.']],
+    };
+    if (toggles[action]) {
+        const [key, value, replies] = toggles[action];
+        if (!updateGroupSetting(groupId, key, value)) {
+            await celia.sendMessage(groupId, { text: 'Je n’ai pas réussi à enregistrer ce réglage.' }, { quoted: message });
+        } else {
+            await celia.sendMessage(groupId, { text: replies[Math.floor(Math.random() * replies.length)] }, { quoted: message });
+        }
+        return true;
+    }
     if (action === 'invite') {
         const code = await celia.groupInviteCode(groupId);
         await celia.sendMessage(groupId, { text: `Voici le lien du groupe : https://chat.whatsapp.com/${code}\nPartagez-le avec les personnes que vous souhaitez inviter.` }, { quoted: message });
+        return true;
+    }
+
+    if (action === 'close' || action === 'open') {
+        await celia.groupSettingUpdate(groupId, action === 'close' ? 'announcement' : 'not_announcement');
+        const answers = action === 'close'
+            ? ['C’est fait, seuls les admins peuvent écrire pour le moment.', 'J’ai fermé le groupe aux messages des membres.', 'D’accord, le groupe est fermé pour l’instant.']
+            : ['C’est bon, tout le monde peut de nouveau écrire.', 'J’ai rouvert le groupe.', 'Le groupe est de nouveau ouvert aux messages.'];
+        await celia.sendMessage(groupId, { text: answers[Math.floor(Math.random() * answers.length)] }, { quoted: message });
+        return true;
+    }
+    if (action === 'group-info') {
+        const metadata = await celia.groupMetadata(groupId);
+        const admins = (metadata.participants || []).filter(participant => participant.admin);
+        const description = metadata.desc ? `\nDescription : ${String(metadata.desc).slice(0, 500)}` : '';
+        await celia.sendMessage(groupId, {
+            text: `Groupe : ${metadata.subject || 'Sans nom'}\nMembres : ${metadata.participants?.length || 0}\nAdmins : ${admins.length}${description}`,
+        }, { quoted: message });
+        return true;
+    }
+    if (action === 'new-link') {
+        const code = await celia.groupRevokeInvite(groupId);
+        await celia.sendMessage(groupId, { text: `J’ai renouvelé le lien : https://chat.whatsapp.com/${code}` }, { quoted: message });
+        return true;
+    }
+    if (action === 'tag-all' || action === 'hide-tag') {
+        const metadata = await celia.groupMetadata(groupId);
+        const mentions = (metadata.participants || []).map(participant => participant.id || participant.jid).filter(Boolean);
+        const contextText = String(text || '').replace(/@?c[eé]lia/ig, '').trim();
+        await celia.sendMessage(groupId, {
+            text: `${action === 'hide-tag' ? ' ' : (contextText || 'Petit message pour tout le monde')}\n${mentions.map(jid => `@${jid.split('@')[0]}`).join(' ')}`,
+            mentions,
+        }, { quoted: message });
         return true;
     }
 
@@ -738,47 +1195,53 @@ async function handleAdminIntent(celia, message, text, botJid) {
     return true;
 }
 
-async function generateVoice(text, config) {
+async function generateVoice(text, config, timeoutMs = 45_000) {
     if (!hasGeminiApiKey(config)) return null;
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 45000);
-    try {
-        const response = await fetchWithGeminiKeyFallback('https://generativelanguage.googleapis.com/v1beta/interactions', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-                model: config.GEMINI_TTS_MODEL,
-                input: [{
-                    type: 'user_input',
-                    content: [{
-                        type: 'text',
-                        text,
-                        annotations: [{
-                            type: 'speech_metadata',
-                            style: 'Speak in French with a light Gabonese French accent. Young feminine voice, warm and conversational, natural pacing, clear pronunciation, lively but not theatrical, with human-like intonation and pauses.',
+    const models = [...new Set([config.GEMINI_TTS_MODEL, 'gemini-3.8-flash-lite-tts'].filter(Boolean))];
+    for (const model of models) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            const response = await fetchWithGeminiKeyFallback('https://generativelanguage.googleapis.com/v1beta/interactions', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                    model,
+                    input: [{
+                        type: 'user_input',
+                        content: [{
+                            type: 'text',
+                            text,
+                            annotations: [{
+                                type: 'speech_metadata',
+                                style: 'Speak in French with a light Gabonese French accent. Young feminine voice, warm and conversational, natural pacing, clear pronunciation, lively but not theatrical, with human-like intonation and pauses.',
+                            }],
                         }],
                     }],
-                }],
-                response_format: { type: 'audio' },
-                generation_config: { speech_config: [{ voice: config.GEMINI_TTS_VOICE }] },
-            }),
-            signal: controller.signal,
-        }, config);
-        if (!response.ok) {
-            const details = await response.text();
-            console.error(`[Célia TTS] Gemini HTTP ${response.status}: ${details.slice(0, 300)}`);
-            return null;
+                    response_format: { type: 'audio' },
+                    generation_config: { speech_config: [{ voice: config.GEMINI_TTS_VOICE || 'Leda' }] },
+                }),
+                signal: controller.signal,
+            }, config);
+            if (!response.ok) {
+                const details = await response.text();
+                console.error(`[Célia TTS] ${model} HTTP ${response.status}: ${details.slice(0, 300)}`);
+                continue;
+            }
+            const result = await response.json();
+            const audioBase64 = result.output_audio?.data
+                || result.steps?.flatMap(step => step.content || [])
+                    .filter(item => item.type === 'audio' && item.data)
+                    .at(-1)?.data;
+            if (audioBase64) return Buffer.from(audioBase64, 'base64');
+            console.warn(`[Célia TTS] ${model} n’a pas renvoyé de données audio; essai du modèle suivant.`);
+        } catch (error) {
+            console.error(`[Célia TTS] Échec de ${model}:`, error.message);
+        } finally {
+            clearTimeout(timeout);
         }
-        const result = await response.json();
-        const audioBase64 = result.output_audio?.data
-            || result.steps?.flatMap(step => step.content || [])
-                .filter(item => item.type === 'audio')
-                .at(-1)?.data;
-        return audioBase64 ? Buffer.from(audioBase64, 'base64') : null;
-    } finally {
-        clearTimeout(timeout);
     }
+    return null;
 }
 
 function toOpusVoiceNote(wavBuffer) {
@@ -789,9 +1252,19 @@ function toOpusVoiceNote(wavBuffer) {
             '-application', 'voip', '-f', 'ogg', 'pipe:1',
         ]);
         const chunks = [];
+        const timeout = setTimeout(() => {
+            ffmpeg.kill('SIGKILL');
+            resolve(null);
+        }, 12_000);
         ffmpeg.stdout.on('data', chunk => chunks.push(chunk));
-        ffmpeg.on('error', () => resolve(null));
-        ffmpeg.on('close', code => resolve(code === 0 ? Buffer.concat(chunks) : null));
+        ffmpeg.on('error', () => {
+            clearTimeout(timeout);
+            resolve(null);
+        });
+        ffmpeg.on('close', code => {
+            clearTimeout(timeout);
+            resolve(code === 0 ? Buffer.concat(chunks) : null);
+        });
         ffmpeg.stdin.on('error', () => {});
         ffmpeg.stdin.end(wavBuffer);
     });
@@ -800,6 +1273,23 @@ function toOpusVoiceNote(wavBuffer) {
 export default function setupCeliaAIHandler(celia, config) {
     if (attachedCeliaSockets.has(celia)) return;
     attachedCeliaSockets.add(celia);
+    if (!patchedSendMessageSockets.has(celia) && typeof celia.sendMessage === 'function') {
+        const sendMessage = celia.sendMessage.bind(celia);
+        celia.sendMessage = async (jid, content, options) => {
+            const outbound = trackOutboundText(celia, jid, content);
+            try {
+                return await sendMessage(jid, content, options);
+            } catch (error) {
+                if (outbound) {
+                    const entries = ownOutboundTexts.get(celia) || [];
+                    const index = entries.indexOf(outbound);
+                    if (index >= 0) entries.splice(index, 1);
+                }
+                throw error;
+            }
+        };
+        patchedSendMessageSockets.add(celia);
+    }
     diagnostics.handlerAttached += 1;
     diagnostics.lastStage = 'handler_attached';
     let promptPromise;
@@ -843,6 +1333,37 @@ export default function setupCeliaAIHandler(celia, config) {
         const followupKey = `${chatId}:${messageId}`;
         pendingDmFollowups.set(followupKey, { chatId, jid, historyKey, speaker, read: false });
     };
+    celia.ev.on('group-participants.update', async ({ id, participants = [], action } = {}) => {
+        if (!id || !['remove', 'leave'].includes(String(action || '').toLowerCase())) return;
+        const removedJids = participants.map(participant => normalizeJid(typeof participant === 'string'
+            ? participant : participant?.id || participant?.jid || '')).filter(Boolean);
+        if (!removedJids.length) return;
+        if (removedJids.some(jid => getBotJids(celia).has(jid))) {
+            const timer = groupIdleTimers.get(id);
+            if (timer) clearTimeout(timer);
+            groupIdleTimers.delete(id);
+            histories.delete(id);
+            recentGroupMessages.delete(id);
+            lastResponses.delete(id);
+            await unlink(conversationMemoryPath(id)).catch(() => {});
+            console.info(`[Célia mémoire] Historique du groupe ${id} effacé après le retrait du bot.`);
+            return;
+        }
+        const removed = new Set(removedJids);
+        const history = await loadConversationHistory(id);
+        const kept = [];
+        for (let index = 0; index < history.length; index++) {
+            const turn = history[index];
+            if (turn.senderJid && removed.has(turn.senderJid)) {
+                if (history[index + 1]?.role === 'model') index++;
+                continue;
+            }
+            kept.push(turn);
+        }
+        await saveConversationHistory(id, kept);
+        const recent = recentGroupMessages.get(id) || [];
+        recentGroupMessages.set(id, recent.filter(line => !removedJids.some(jid => line.includes(`[${jid}]`))));
+    });
     celia.ev.on('messages.update', updates => {
         for (const item of updates || []) {
             if (!item.key?.fromMe || !item.key?.remoteJid || item.key.remoteJid.endsWith('@g.us')) continue;
@@ -861,7 +1382,7 @@ export default function setupCeliaAIHandler(celia, config) {
                     const prompt = await promptPromise;
                     const history = await loadConversationHistory(followup.historyKey);
                     const answer = await generateReply(
-                        `${prompt}\n\nRELANCE PRIVÉE\nLa personne a lu le dernier message sans répondre. Décide si une petite relance est naturelle dans ce contexte. N'insiste pas, ne reproche rien et ne parle jamais des accusés de lecture. Si la conversation ne demande aucune suite, si la personne avait dit qu'elle était occupée, qu'elle arrivait ou qu'elle répondrait plus tard, réponds exactement [SKIP]. Sinon, écris un seul message bref et léger.`,
+                        `${prompt}\n\nRELANCE PRIVÉE\nLa personne a lu le dernier message sans répondre. Décide si une petite relance est naturelle dans ce contexte. N'insiste pas, ne reproche rien et ne parle jamais des accusés de lecture. Si la conversation ne demande aucune suite, si la personne avait dit qu'elle était occupée, qu'elle arrivait ou qu'elle répondrait plus tard, réponds exactement [SKIP]. Sinon, écris un seul message bref et léger. Tu peux parfois dire « Yo, tu ne veux plus parler avec moi ? », mais varie la formulation et garde un ton affectueux, sans culpabiliser.`,
                         history,
                         followup.speaker,
                         'Évalue si une relance discrète convient maintenant.',
@@ -901,7 +1422,7 @@ export default function setupCeliaAIHandler(celia, config) {
                 const recent = recentGroupMessages.get(groupId) || [];
                 if (!history.length && !recent.length) return;
                 const answer = await generateReply(prompt, history, 'Le groupe',
-                    `Le groupe est calme depuis un moment. Voici les derniers messages :\n${recent.slice(-8).join('\n')}\nSi cela semble naturel, lance une petite relance liée à la conversation, en un message court. Sinon réponds exactement [SKIP].`, config);
+                    `Le groupe est calme depuis un moment. Voici les derniers messages :\n${recent.slice(-8).join('\n')}\nSi cela s’y prête, lance une petite relance courte et liée à la discussion. Tu peux parfois taquiner doucement le groupe avec une phrase variée comme « vous êtes devenus silencieux, vous ne voulez plus me parler ? »; ne culpabilise personne et ne répète pas toujours la même formule. Sinon réponds exactement [SKIP].`, config);
                 if (!answer || /^\[SKIP\]$/i.test(answer.trim())) return;
                 await celia.sendMessage(groupId, { text: answer.slice(0, 700) });
                 lastResponses.set(groupId, Date.now());
@@ -923,13 +1444,35 @@ export default function setupCeliaAIHandler(celia, config) {
         for (const message of messages || []) {
             const chatId = message.key?.remoteJid;
             const messageId = message.key?.id;
-            if (!chatId || !messageId || message.key.fromMe) continue;
+            if (!chatId || !messageId) continue;
+            if (message.key.fromMe) {
+                const selfChatOwner = !chatId.endsWith('@g.us')
+                    && checkIsOwner(chatId, chatId.split('@')[0], message, celia);
+                if (!selfChatOwner || consumeOutboundEcho(celia, message)) continue;
+                diagnostics.lastStage = 'owner_self_dm_received';
+                console.info('[Célia DM] Message du propriétaire reçu dans son propre compte WhatsApp; traitement activé.');
+            }
             const messageInfo = getMessageInfo(message, celia);
             diagnostics.inbound += 1;
             diagnostics.lastStage = 'inbound_message';
 
             const isGroup = chatId.endsWith('@g.us');
             if (chatId === 'status@broadcast') {
+                const statusDedupeKey = `${message.key.participant || message.key.participantAlt || ''}:${messageId}`;
+                if (seenStatusMessages.has(statusDedupeKey)) continue;
+                seenStatusMessages.add(statusDedupeKey);
+                if (seenStatusMessages.size > 5000) seenStatusMessages.clear();
+                if (config.AUTO_VIEW_STATUSES !== false && typeof celia.readMessages === 'function') {
+                    diagnostics.readAttempts += 1;
+                    celia.readMessages([message.key]).then(() => {
+                        diagnostics.readSuccess += 1;
+                    }).catch(error => {
+                        diagnostics.readErrors += 1;
+                        diagnostics.lastErrorAt = new Date().toISOString();
+                        diagnostics.lastErrorName = error?.name || 'Error';
+                        console.error('[Célia statut] Marquage comme vu impossible:', error.message);
+                    });
+                }
                 const statusOwnerIds = [message.key.participantAlt, message.key.participant, message.key.remoteJidAlt]
                     .filter(value => typeof value === 'string' && value)
                     .map(normalizeJid);
@@ -945,17 +1488,6 @@ export default function setupCeliaAIHandler(celia, config) {
                 const registrations = await getRegistrations();
                 const statusOwner = findRegisteredContact(registrations, statusOwnerIds);
                 if (!statusOwner?.statusOptIn) continue;
-                if (config.AUTO_READ_MESSAGES !== false && typeof celia.readMessages === 'function') {
-                    diagnostics.readAttempts += 1;
-                    celia.readMessages([message.key]).then(() => {
-                        diagnostics.readSuccess += 1;
-                    }).catch(error => {
-                        diagnostics.readErrors += 1;
-                        diagnostics.lastErrorAt = new Date().toISOString();
-                        diagnostics.lastErrorName = error?.name || 'Error';
-                        console.error('[Célia statut] Lecture impossible:', error.message);
-                    });
-                }
                 const statusOwnerJid = statusOwnerIds.find(jid => jid.endsWith('@s.whatsapp.net'))
                     || (statusOwner.phone ? `${statusOwner.phone}@s.whatsapp.net` : statusOwner.jid);
                 if (!statusOwnerJid || !statusOwnerJid.endsWith('@s.whatsapp.net')) continue;
@@ -1084,20 +1616,27 @@ export default function setupCeliaAIHandler(celia, config) {
                     const registrations = await getRegistrations();
                     let registeredContact = findRegisteredContact(registrations, senderIds);
                     const isOwner = checkIsOwner(senderJid, senderIds.find(jid => jid.endsWith('@s.whatsapp.net'))?.split('@')[0], message, celia);
-                    if (isOwner && !registeredContact) {
-                        registeredContact = {
+                    if (isOwner) {
+                        registeredContact ||= {
                             jid: senderJid,
-                            aliases: senderIds,
+                            aliases: [],
                             name: String(message.pushName || 'Messy').trim().slice(0, 100),
-                            phone: '24166230950',
+                            phone: String(config.OWNER_NUMBER || '24166230950').replace(/\D/g, ''),
                             registeredAt: new Date().toISOString(),
-                            statusOptIn: true,
-                            contactSaveRequestedAt: new Date().toISOString(),
                         };
+                        registeredContact.aliases = [...new Set([...(registeredContact.aliases || []), ...senderIds])];
+                        registeredContact.phone ||= String(config.OWNER_NUMBER || '24166230950').replace(/\D/g, '');
+                        registeredContact.statusOptIn = true;
+                        registeredContact.contactSaveRequestedAt ||= new Date().toISOString();
                         registrations.set(registeredContact.jid, registeredContact);
-                        await saveRegistrations(registrations);
-                        await rememberStatusContact('24166230950@s.whatsapp.net');
                         registrationsPromise = Promise.resolve(registrations);
+                        // Keep the owner DM path available even if local persistence fails.
+                        saveRegistrations(registrations).catch(error => {
+                            console.error('[Célia inscriptions] Sauvegarde du propriétaire impossible:', error.message);
+                        });
+                        rememberStatusContact(`${registeredContact.phone}@s.whatsapp.net`).catch(error => {
+                            console.error('[Célia statut] Enregistrement du propriétaire impossible:', error.message);
+                        });
                     }
                     if (isRegistrationMessage(text)) {
                         const contact = registeredContact || {
@@ -1168,7 +1707,11 @@ export default function setupCeliaAIHandler(celia, config) {
                     const dmAudio = dmContent.audioMessage;
                     const dmImage = dmContent.imageMessage;
                     const dmSticker = dmContent.stickerMessage;
+                    const dmVideo = dmContent.videoMessage;
+                    const dmMemoryMediaType = dmVideo ? 'vidéo' : dmImage ? 'image' : '';
+                    let dmAudioTranscriptionFailed = false;
                     if (dmAudio && hasGeminiApiKey(config)) {
+                        diagnostics.lastStage = 'dm_audio_transcribing';
                         const fileLength = getAudioFileLength(dmAudio);
                         if (!fileLength || fileLength <= (config.MAX_AUDIO_INPUT_BYTES || 15 * 1024 * 1024)) {
                             try {
@@ -1177,15 +1720,43 @@ export default function setupCeliaAIHandler(celia, config) {
                                 if (audio.length > (config.MAX_AUDIO_INPUT_BYTES || 15 * 1024 * 1024)) throw new Error('Audio trop volumineux.');
                                 const mimeType = String(dmAudio.mimetype || 'audio/ogg').split(';')[0].trim().toLowerCase();
                                 const transcript = await transcribeAudio(audio, mimeType, config);
-                                if (transcript) text = `${text ? `${text}\n` : ''}Transcription de l’audio : ${transcript}`;
+                                if (transcript) {
+                                    text = `${text ? `${text}\n` : ''}Transcription de l’audio : ${transcript}`;
+                                    diagnostics.lastStage = 'dm_audio_transcribed';
+                                } else {
+                                    text = `${text ? `${text}\n` : ''}[La note vocale a été reçue, mais aucune transcription n’a abouti.]`;
+                                    dmAudioTranscriptionFailed = true;
+                                    diagnostics.lastStage = 'dm_audio_transcription_empty';
+                                }
                             } catch (error) {
                                 console.error('[Célia DM] Transcription audio impossible:', error.message);
+                                dmAudioTranscriptionFailed = true;
                             }
                         } else {
                             text = `${text ? `${text}\n` : ''}[La note vocale est trop volumineuse pour être écoutée.]`;
+                            dmAudioTranscriptionFailed = true;
                         }
                     }
+                    if (dmAudioTranscriptionFailed && !extractedText) {
+                        await celia.sendMessage(chatId, {
+                            text: 'Je n’ai pas réussi à écouter cette note vocale. Renvoie-la ou écris-moi ce qu’elle dit.',
+                        }, { quoted: message }).catch(() => {});
+                        continue;
+                    }
                     const hasDeferredReply = hasBusyCommitment(text);
+                    if (dmVideo && hasGeminiApiKey(config)) {
+                        try {
+                            const videoResult = await analyzeShortVideo(celia, message, dmVideo, config, dmVideo.caption || text);
+                            if (videoResult.tooLong) {
+                                await celia.sendMessage(chatId, { text: 'Je peux regarder les vidéos jusqu’à 6 secondes. Tu peux m’en envoyer un extrait plus court ?' }, { quoted: message });
+                                continue;
+                            }
+                            if (videoResult.description) text = `${text ? `Légende : ${text}\n` : ''}Description de la vidéo : ${videoResult.description}`;
+                        } catch (error) {
+                            console.error('[Célia DM] Lecture vidéo impossible:', error.message);
+                            text = `${text ? `${text}\n` : ''}[Je n’ai pas réussi à analyser cette vidéo.]`;
+                        }
+                    }
                     if ((dmImage || dmSticker) && hasGeminiApiKey(config)) {
                         try {
                             let image = await downloadMediaMessage(message, 'buffer', {}, {
@@ -1211,39 +1782,16 @@ export default function setupCeliaAIHandler(celia, config) {
                     if ((dmImage || dmSticker)
                         && Math.random() >= (config.DM_IMAGE_COMMENT_CHANCE ?? 0.68)) continue;
                     if (isCeliaVideoRequest(text)) {
-                        const videoPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), config.CELIA_VIDEO_PATH || 'media/celia-video.mp4');
-                        try {
-                            const video = await readFile(videoPath);
-                            const extension = path.extname(videoPath).toLowerCase();
-                            const mimetype = extension === '.webm' ? 'video/webm' : extension === '.mov' ? 'video/quicktime' : 'video/mp4';
-                            await celia.sendMessage(chatId, { video, mimetype, caption: config.CELIA_DISPLAY_NAME || 'Célia' }, { quoted: message });
-                        } catch (error) {
-                            if (error.code !== 'ENOENT') console.error('[Célia DM] Envoi de la vidéo impossible:', error.message);
-                            await celia.sendMessage(chatId, { text: 'Je n’ai pas encore de vidéo configurée.' }, { quoted: message });
+                        try { await sendCeliaVideo(celia, chatId, message, config, senderJid); }
+                        catch (error) {
+                            console.error('[Célia DM] Envoi de la vidéo impossible:', error.message);
+                            await celia.sendMessage(chatId, { text: 'Je n’ai pas réussi à envoyer la vidéo.' }, { quoted: message }).catch(() => {});
                         }
                         continue;
                     }
                     if (isCeliaPhotoRequest(text)) {
                         try {
-                            const photoPaths = await getCeliaPhotos(config);
-                            const selectedPaths = isMultipleCeliaPhotosRequest(text) ? photoPaths : photoPaths.slice(0, 1);
-                            let sent = 0;
-                            for (const photoPath of selectedPaths) {
-                                try {
-                                    const photo = await readFile(photoPath);
-                                    const extension = path.extname(photoPath).toLowerCase();
-                                    const mimetype = extension === '.png' ? 'image/png' : extension === '.webp' ? 'image/webp' : 'image/jpeg';
-                                    await celia.sendMessage(chatId, {
-                                        image: photo,
-                                        mimetype,
-                                        ...(sent === 0 ? { caption: `${config.CELIA_DISPLAY_NAME || 'Célia'}, ${config.CELIA_AGE || 18} ans.` } : {}),
-                                    }, sent === 0 ? { quoted: message } : {});
-                                    sent++;
-                                } catch (error) {
-                                    if (error.code !== 'ENOENT') throw error;
-                                }
-                            }
-                            if (!sent) await celia.sendMessage(chatId, { text: 'Mes photos ne sont pas encore configurées ici.' }, { quoted: message });
+                            await sendCeliaPhoto(celia, chatId, message, config, senderJid, isMultipleCeliaPhotosRequest(text));
                         } catch (error) {
                             console.error('[Célia DM] Envoi des photos impossible:', error.message);
                             await celia.sendMessage(chatId, { text: 'Je n’ai pas réussi à envoyer mes photos.' }, { quoted: message });
@@ -1301,6 +1849,7 @@ export default function setupCeliaAIHandler(celia, config) {
                         diagnostics.lastStage = 'dm_ai_generation';
                         const historyKey = `dm:${registeredContact.jid}`;
                         const speaker = registeredContact.name || message.pushName || senderJid.split('@')[0] || 'Toi';
+                        const relationship = await updateRelationshipMemory(senderJid, text);
                         await enqueueReply(chatId, async () => {
                             promptPromise ||= readFile(promptPath, 'utf8');
                             const prompt = await promptPromise;
@@ -1308,16 +1857,25 @@ export default function setupCeliaAIHandler(celia, config) {
                             const explicitAudioRequest = isExplicitAudioReplyRequest(text);
                             const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
                             await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', chatId);
-                            const dmPrompt = `${prompt}\n\nCONVERSATION PRIVÉE APRÈS INSCRIPTION\nCette personne s’est inscrite explicitement aux échanges privés. Tu peux répondre normalement à ses DM. Ne lui demande pas une autorisation supplémentaire, ne la menace pas de blocage et ne prétends pas que les DM sont interdits. Garde ta personnalité habituelle.`;
+                            const dmPrompt = `${prompt}\n\nCONVERSATION PRIVÉE APRÈS INSCRIPTION\nCette personne s’est inscrite explicitement aux échanges privés. Tu peux répondre normalement à ses DM. Ne lui demande pas une autorisation supplémentaire, ne la menace pas de blocage et ne prétends pas que les DM sont interdits. Garde ta personnalité habituelle.${relationship.context ? `\n\nREPÈRE DE RELATION : ${relationship.context}` : ''}`;
                             const dmMessageText = `${text}${await ownMessageReference(message, text, history, celia)}`;
+                            const userTurn = {
+                                role: 'user', parts: [{ text: `${speaker}: ${dmMessageText}` }],
+                                ...(dmMemoryMediaType ? { mediaRef: messageId, mediaType: dmMemoryMediaType } : {}),
+                            };
+                            await saveConversationHistory(historyKey, [...history, userTurn].slice(-MAX_HISTORY));
+                            if (dmMemoryMediaType) scheduleMediaMemoryRedaction(historyKey, messageId, speaker, dmMemoryMediaType);
                             const answer = await generateReply(dmPrompt, history, speaker, dmMessageText, config);
+                            await notifyAiRecovered(celia, chatId);
                             if (!answer) {
                                 await celia.sendPresenceUpdate('paused', chatId);
                                 return;
                             }
-                            const reply = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
+                            let reply = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
+                            // Keep the former behavior: randomly voice substantial
+                            // replies, but don't spend a TTS request on tiny answers.
                             const sendAsAudio = explicitAudioRequest || (reply.length >= 18 && wantsAudio);
-                            const audio = sendAsAudio ? await generateVoice(reply, config) : null;
+                            const audio = sendAsAudio ? await generateVoice(reply, config, 45_000) : null;
                             let sentReply;
                             if (audio) {
                                 const opusAudio = await toOpusVoiceNote(audio);
@@ -1331,6 +1889,7 @@ export default function setupCeliaAIHandler(celia, config) {
                                     ? `${reply}\n\nJe n’ai pas réussi à joindre l’audio cette fois.`
                                     : reply;
                                 sentReply = await celia.sendMessage(chatId, { text: fallbackText }, { quoted: message });
+                                reply = await editIfObviousWritingSlip(celia, chatId, sentReply, fallbackText);
                             }
                             diagnostics.repliesSent += 1;
                             diagnostics.lastStage = 'dm_reply_sent';
@@ -1342,9 +1901,13 @@ export default function setupCeliaAIHandler(celia, config) {
                             }
                             await saveConversationHistory(historyKey, [
                                 ...history,
-                                { role: 'user', parts: [{ text: `${speaker}: ${text}` }] },
+                                {
+                                    role: 'user', parts: [{ text: `${speaker}: ${text}` }],
+                                    ...(dmMemoryMediaType ? { mediaRef: messageId, mediaType: dmMemoryMediaType } : {}),
+                                },
                                 { role: 'model', parts: [{ text: reply }] },
                             ].slice(-MAX_HISTORY));
+                            if (dmMemoryMediaType) scheduleMediaMemoryRedaction(historyKey, messageId, speaker, dmMemoryMediaType);
                         });
                         await celia.sendPresenceUpdate('paused', chatId);
                     } catch (error) {
@@ -1354,10 +1917,20 @@ export default function setupCeliaAIHandler(celia, config) {
                         diagnostics.lastStage = 'dm_reply_error';
                         await celia.sendPresenceUpdate('paused', chatId).catch(() => {});
                         console.error('[Célia DM] Erreur de réponse:', error.message);
-                        await celia.sendMessage(chatId, { text: 'Je n’arrive pas à répondre pour le moment. Réessaie dans un instant.' }, { quoted: message }).catch(() => {});
+                        if (isGeminiServiceError(error)) {
+                            await notifyAiUnavailable(celia, chatId, message);
+                        } else {
+                            await celia.sendMessage(chatId, { text: 'Je n’arrive pas à répondre là. Réessaie dans un instant.' }, { quoted: message }).catch(() => {});
+                        }
                     }
                 } catch (error) {
+                    diagnostics.lastStage = 'dm_registration_error';
+                    diagnostics.lastErrorAt = new Date().toISOString();
+                    diagnostics.lastErrorName = error?.name || 'Error';
                     console.error('[Célia inscriptions] Traitement impossible:', error.message);
+                    await celia.sendMessage(chatId, {
+                        text: 'Je n’ai pas réussi à traiter ton message cette fois. Réessaie dans un instant.',
+                    }, { quoted: message }).catch(() => {});
                 }
                 continue;
             }
@@ -1386,31 +1959,55 @@ export default function setupCeliaAIHandler(celia, config) {
                     }
                 }
             }
-            const imageMessage = unwrapMessage(message.message).imageMessage;
+            const groupContent = unwrapMessage(message.message);
+            const imageMessage = groupContent.imageMessage;
+            const stickerMessage = groupContent.stickerMessage;
+            const videoMessage = groupContent.videoMessage;
+            const groupMemoryMediaType = videoMessage ? 'vidéo' : imageMessage ? 'image' : '';
             const botJids = getBotJids(celia);
             if (!botJids.size) continue;
 
-            const triggered = isTriggered(message, text, botJids);
             const senderJid = normalizeJid(messageInfo.sender || message.key.participantAlt || message.key.participant || '');
+            const ownerInGroup = checkIsOwner(senderJid, senderJid.split('@')[0], message, celia);
+            const triggered = ownerInGroup || isTriggered(message, text, botJids);
             const randomChance = config.RANDOM_GROUP_REPLY_CHANCE ?? 0.035;
             const authorCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90000;
-            if (imageMessage && hasGeminiApiKey(config)) {
+            if (videoMessage && hasGeminiApiKey(config)) {
                 try {
-                    const image = await downloadMediaMessage(message, 'buffer', {}, {
+                    const videoResult = await analyzeShortVideo(celia, { ...message, message: groupContent }, videoMessage, config, videoMessage.caption || text);
+                    if (videoResult.tooLong) {
+                        text = `${text ? `${text}\n` : ''}[Vidéo ignorée : Célia peut analyser les clips jusqu’à 6 secondes.]`;
+                    } else if (videoResult.description) {
+                        text = `${text ? `Légende du message : ${text}\n` : ''}Description de la vidéo : ${videoResult.description}`;
+                    }
+                } catch (error) {
+                    console.error('[Célia vision] Analyse de la vidéo impossible:', error.message);
+                    text = `${text ? `${text}\n` : ''}[Je n’ai pas réussi à analyser cette vidéo.]`;
+                }
+            }
+            if ((imageMessage || stickerMessage) && hasGeminiApiKey(config)) {
+                try {
+                    let image = await downloadMediaMessage({ ...message, message: groupContent }, 'buffer', {}, {
                         logger: console,
                         reuploadRequest: celia.updateMediaMessage,
                     });
-                    const mimeType = String(imageMessage.mimetype || 'image/jpeg').split(';')[0].trim();
-                    const description = await describeImage(image, mimeType, imageMessage.caption || text, config);
-                    if (description) text = `${text ? `Légende du message : ${text}\n` : ''}Description de l’image : ${description}`;
+                    let mimeType = String((stickerMessage || imageMessage).mimetype || (stickerMessage ? 'image/webp' : 'image/jpeg')).split(';')[0].trim();
+                    if (stickerMessage || mimeType === 'image/webp') {
+                        image = await sharp(image, { page: 0 }).png().toBuffer();
+                        mimeType = 'image/png';
+                    }
+                    const description = await describeImage(image, mimeType,
+                        `${stickerMessage ? 'Autocollant reçu. ' : ''}${imageMessage?.caption || text || ''}`, config);
+                    if (description) text = `${text ? `Légende du message : ${text}\n` : ''}${stickerMessage ? 'Description du sticker' : 'Description de l’image'} : ${description}`;
                 } catch (error) {
-                    console.error('[Célia vision] Erreur de lecture image:', error.message);
+                    console.error(`[Célia vision] Erreur de lecture ${stickerMessage ? 'sticker' : 'image'}:`, error.message);
+                    if (!text && stickerMessage) text = '[Un sticker a été envoyé, mais sa lecture a échoué.]';
                 }
             }
-            if (!text) text = 'Un membre a partagé une image dans le groupe.';
-            const speaker = message.pushName || senderJid.split('@')[0] || 'Membre';
+            if (!text) text = stickerMessage ? 'Un membre a envoyé un sticker.' : imageMessage ? 'Un membre a partagé une image dans le groupe.' : '';
+            const speaker = ownerInGroup ? 'Messy, le propriétaire de Célia' : message.pushName || senderJid.split('@')[0] || 'Membre';
             const recent = recentGroupMessages.get(groupId) || [];
-            recent.push(`${speaker}: ${text}`);
+            recent.push(`${speaker} [${senderJid}]: ${text}`);
             recentGroupMessages.set(groupId, recent.slice(-12));
             scheduleQuietCheck(groupId);
 
@@ -1421,6 +2018,23 @@ export default function setupCeliaAIHandler(celia, config) {
             if (!triggered && !randomEligible && !explicitAudioRequest) {
                 diagnostics.groupIgnored += 1;
                 diagnostics.lastStage = 'group_not_triggered';
+                continue;
+            }
+
+            if (triggered && isCeliaVideoRequest(text)) {
+                try { await sendCeliaVideo(celia, groupId, message, config, senderJid); }
+                catch (error) {
+                    console.error('[Célia groupe] Envoi de vidéo impossible:', error.message);
+                    await celia.sendMessage(groupId, { text: 'Je n’ai pas réussi à envoyer la vidéo.' }, { quoted: message }).catch(() => {});
+                }
+                continue;
+            }
+            if (triggered && isCeliaPhotoRequest(text)) {
+                try { await sendCeliaPhoto(celia, groupId, message, config, senderJid, isMultipleCeliaPhotosRequest(text)); }
+                catch (error) {
+                    console.error('[Célia groupe] Envoi de photos impossible:', error.message);
+                    await celia.sendMessage(groupId, { text: 'Je n’ai pas réussi à envoyer les photos.' }, { quoted: message }).catch(() => {});
+                }
                 continue;
             }
 
@@ -1458,12 +2072,20 @@ export default function setupCeliaAIHandler(celia, config) {
                 const groupContext = recentContext.length
                     ? `CONTEXTE RÉCENT DU GROUPE (ordre chronologique; ces messages ne te sont pas tous adressés) :\n${recentContext.join('\n')}\n\n`
                     : '';
+                const relationship = await updateRelationshipMemory(senderJid, text);
                 const messageForModel = triggered
-                    ? `${groupContext}MESSAGE ACTUEL ADRESSÉ À CÉLIA : ${text}${ownReference}`
-                    : `${groupContext}MESSAGE ACTUEL : ${text}${ownReference}\n\nTu n’es pas obligée de répondre à ce message. Réponds seulement si une intervention courte et naturelle convient; sinon réponds exactement [SKIP].`;
+                    ? `${groupContext}${relationship.context ? `REPÈRE DE RELATION : ${relationship.context}\n` : ''}MESSAGE ACTUEL ADRESSÉ À CÉLIA : ${text}${ownReference}`
+                    : `${groupContext}${relationship.context ? `REPÈRE DE RELATION : ${relationship.context}\n` : ''}MESSAGE ACTUEL : ${text}${ownReference}\n\nTu n’es pas obligée de répondre à ce message. Réponds seulement si une intervention courte et naturelle convient; sinon réponds exactement [SKIP].`;
+                const userTurn = {
+                    role: 'user', parts: [{ text: `${speaker}: ${text}` }], senderJid,
+                    ...(groupMemoryMediaType ? { mediaRef: messageId, mediaType: groupMemoryMediaType } : {}),
+                };
+                await saveConversationHistory(groupId, [...history, userTurn].slice(-MAX_HISTORY));
+                if (groupMemoryMediaType) scheduleMediaMemoryRedaction(groupId, messageId, speaker, groupMemoryMediaType);
                 const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
                 await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', groupId);
                 const answer = await generateReply(prompt, history, speaker, messageForModel, config);
+                await notifyAiRecovered(celia, groupId);
                 if (!answer || (!triggered && !explicitAudioRequest && /^\[SKIP\]$/i.test(answer.trim()))) {
                     diagnostics.lastStage = 'group_ai_skipped';
                     await celia.sendPresenceUpdate('paused', groupId);
@@ -1471,7 +2093,8 @@ export default function setupCeliaAIHandler(celia, config) {
                 }
                 const trimmedAnswer = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
                 const sendAsAudio = explicitAudioRequest || (trimmedAnswer.length >= 18 && wantsAudio);
-                const audio = sendAsAudio ? await generateVoice(trimmedAnswer, config) : null;
+                const audio = sendAsAudio ? await generateVoice(trimmedAnswer, config, 45_000) : null;
+                let finalAnswer = trimmedAnswer;
                 if (audio) {
                     const opusAudio = await toOpusVoiceNote(audio);
                     await celia.sendPresenceUpdate('recording', groupId);
@@ -1483,11 +2106,12 @@ export default function setupCeliaAIHandler(celia, config) {
                     const fallbackText = explicitAudioRequest
                         ? `${trimmedAnswer}\n\nJe n’ai pas réussi à joindre l’audio cette fois.`
                         : trimmedAnswer;
-                    await celia.sendMessage(groupId, { text: fallbackText }, { quoted: message });
+                    const sentReply = await celia.sendMessage(groupId, { text: fallbackText }, { quoted: message });
+                    finalAnswer = await editIfObviousWritingSlip(celia, groupId, sentReply, fallbackText);
                 }
                 diagnostics.repliesSent += 1;
                 diagnostics.lastStage = 'group_reply_sent';
-                rememberOwnMessage(trimmedAnswer).catch(error => console.warn('[Célia] Mémorisation locale impossible:', error.message));
+                rememberOwnMessage(finalAnswer).catch(error => console.warn('[Célia] Mémorisation locale impossible:', error.message));
 
                 if (Math.random() < (config.STICKER_REPLY_CHANCE ?? 0.33)) {
                     const sticker = await makeSticker();
@@ -1497,10 +2121,14 @@ export default function setupCeliaAIHandler(celia, config) {
 
                 const nextHistory = [
                     ...history,
-                    { role: 'user', parts: [{ text: `${speaker}: ${text}` }] },
-                    { role: 'model', parts: [{ text: trimmedAnswer }] },
+                    {
+                        role: 'user', parts: [{ text: `${speaker}: ${text}` }], senderJid,
+                        ...(groupMemoryMediaType ? { mediaRef: messageId, mediaType: groupMemoryMediaType } : {}),
+                    },
+                    { role: 'model', parts: [{ text: finalAnswer }] },
                 ].slice(-MAX_HISTORY);
                 await saveConversationHistory(groupId, nextHistory);
+                if (groupMemoryMediaType) scheduleMediaMemoryRedaction(groupId, messageId, speaker, groupMemoryMediaType);
             } catch (error) {
                 diagnostics.aiErrors += 1;
                 diagnostics.lastErrorAt = new Date().toISOString();
@@ -1508,7 +2136,9 @@ export default function setupCeliaAIHandler(celia, config) {
                 diagnostics.lastStage = 'group_reply_error';
                 await celia.sendPresenceUpdate('paused', groupId).catch(() => {});
                 console.error('[Célia IA] Erreur de réponse:', error.message);
-                if (triggered) {
+                if (isGeminiServiceError(error)) {
+                    await notifyAiUnavailable(celia, groupId, message);
+                } else if (triggered) {
                     await celia.sendMessage(groupId, { text: 'Je n’arrive pas à répondre pour le moment. Réessaie dans un instant.' }, { quoted: message }).catch(() => {});
                 }
             }
