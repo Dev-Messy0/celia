@@ -18,6 +18,7 @@ const recentGroupMessages = new Map();
 const lastStatusComments = new Map();
 const seenMessages = new Set();
 const replyQueues = new Map();
+const latestReplyTickets = new Map();
 const lastGroupReactions = new Map();
 const pendingDmFollowups = new Map();
 const dmFollowupTimers = new Map();
@@ -46,13 +47,17 @@ const MEMORY_MAX_CHARS = 1200;
 let geminiKeyCursor = 0;
 
 async function enqueueReply(chatId, task) {
+    const ticket = (latestReplyTickets.get(chatId) || 0) + 1;
+    latestReplyTickets.set(chatId, ticket);
+    const isCurrent = () => latestReplyTickets.get(chatId) === ticket;
     const previous = replyQueues.get(chatId) || Promise.resolve();
-    const execution = previous.catch(() => {}).then(task);
+    const execution = previous.catch(() => {}).then(() => isCurrent() ? task(isCurrent) : undefined);
     replyQueues.set(chatId, execution);
     try {
         return await execution;
     } finally {
         if (replyQueues.get(chatId) === execution) replyQueues.delete(chatId);
+        if (isCurrent() && !replyQueues.has(chatId)) latestReplyTickets.delete(chatId);
     }
 }
 
@@ -89,13 +94,16 @@ function isGeminiServiceError(error) {
     return /Gemini|modèle Gemini|cl[eé] Gemini|429|RESOURCE_EXHAUSTED|quota/i.test(String(error?.message || error));
 }
 
-async function generateReplyWhenAvailable(prompt, history, speaker, messageText, config) {
+async function generateReplyWhenAvailable(prompt, history, speaker, messageText, config, isCurrent = () => true) {
     let retryDelayMs = 5_000;
     while (true) {
+        if (!isCurrent()) return null;
         try {
-            return await generateReply(prompt, history, speaker, messageText, config);
+            const answer = await generateReply(prompt, history, speaker, messageText, config);
+            return isCurrent() ? answer : null;
         } catch (error) {
             if (!isGeminiServiceError(error)) throw error;
+            if (!isCurrent()) return null;
             console.warn(`[Célia IA] Service indisponible; nouvel essai dans ${Math.round(retryDelayMs / 1000)} s.`);
             await new Promise(resolve => setTimeout(resolve, retryDelayMs));
             retryDelayMs = Math.min(retryDelayMs * 2, 60_000);
@@ -1823,7 +1831,7 @@ export default function setupCeliaAIHandler(celia, config) {
                         const historyKey = `dm:${registeredContact.jid}`;
                         const speaker = registeredContact.name || message.pushName || senderJid.split('@')[0] || 'Toi';
                         const relationship = await updateRelationshipMemory(senderJid, text);
-                        await enqueueReply(chatId, async () => {
+                        await enqueueReply(chatId, async isCurrent => {
                             promptPromise ||= readFile(promptPath, 'utf8');
                             const prompt = await promptPromise;
                             const history = await loadConversationHistory(historyKey);
@@ -1838,8 +1846,8 @@ export default function setupCeliaAIHandler(celia, config) {
                             };
                             await saveConversationHistory(historyKey, [...history, userTurn].slice(-MAX_HISTORY));
                             if (dmMemoryMediaType) scheduleMediaMemoryRedaction(historyKey, messageId, speaker, dmMemoryMediaType);
-                            const answer = await generateReplyWhenAvailable(dmPrompt, history, speaker, dmMessageText, config);
-                            if (!answer) {
+                            const answer = await generateReplyWhenAvailable(dmPrompt, history, speaker, dmMessageText, config, isCurrent);
+                            if (!answer || !isCurrent()) {
                                 await celia.sendPresenceUpdate('paused', chatId);
                                 return;
                             }
@@ -1848,6 +1856,10 @@ export default function setupCeliaAIHandler(celia, config) {
                             // replies, but don't spend a TTS request on tiny answers.
                             const sendAsAudio = explicitAudioRequest || (reply.length >= 18 && wantsAudio);
                             const audio = sendAsAudio ? await generateVoice(reply, config, 45_000) : null;
+                            if (!isCurrent()) {
+                                await celia.sendPresenceUpdate('paused', chatId);
+                                return;
+                            }
                             let sentReply;
                             if (audio) {
                                 const opusAudio = await toOpusVoiceNote(audio);
@@ -2021,7 +2033,7 @@ export default function setupCeliaAIHandler(celia, config) {
             lastResponses.set(groupId, now);
             if (senderJid) lastAuthorResponses.set(senderJid, now);
 
-            await enqueueReply(groupId, async () => {
+            await enqueueReply(groupId, async isCurrent => {
             try {
                 diagnostics.aiAttempts += 1;
                 diagnostics.lastStage = 'group_ai_generation';
@@ -2051,8 +2063,8 @@ export default function setupCeliaAIHandler(celia, config) {
                 if (groupMemoryMediaType) scheduleMediaMemoryRedaction(groupId, messageId, speaker, groupMemoryMediaType);
                 const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
                 await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', groupId);
-                const answer = await generateReplyWhenAvailable(prompt, history, speaker, messageForModel, config);
-                if (!answer || (!triggered && !explicitAudioRequest && /^\[SKIP\]$/i.test(answer.trim()))) {
+                const answer = await generateReplyWhenAvailable(prompt, history, speaker, messageForModel, config, isCurrent);
+                if (!answer || !isCurrent() || (!triggered && !explicitAudioRequest && /^\[SKIP\]$/i.test(answer.trim()))) {
                     diagnostics.lastStage = 'group_ai_skipped';
                     await celia.sendPresenceUpdate('paused', groupId);
                     return;
@@ -2060,6 +2072,10 @@ export default function setupCeliaAIHandler(celia, config) {
                 const trimmedAnswer = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
                 const sendAsAudio = explicitAudioRequest || (trimmedAnswer.length >= 18 && wantsAudio);
                 const audio = sendAsAudio ? await generateVoice(trimmedAnswer, config, 45_000) : null;
+                if (!isCurrent()) {
+                    await celia.sendPresenceUpdate('paused', groupId);
+                    return;
+                }
                 let finalAnswer = trimmedAnswer;
                 if (audio) {
                     const opusAudio = await toOpusVoiceNote(audio);
