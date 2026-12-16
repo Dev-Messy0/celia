@@ -1910,6 +1910,9 @@ export default function setupCeliaAIHandler(celia, config) {
                         }, { quoted: message }).catch(() => {});
                         continue;
                     }
+                    // Garder les mots réellement écrits ou transcrits par la personne
+                    // séparés des descriptions générées à partir d’une image/sticker.
+                    const explicitMediaRequestText = text;
                     if (isImageCreationRequest(text)) {
                         try {
                             await handleImageCreationRequest(celia, chatId, message, text, config);
@@ -1974,9 +1977,9 @@ export default function setupCeliaAIHandler(celia, config) {
                         }
                         continue;
                     }
-                    if (isCeliaPhotoRequest(text)) {
+                    if (isCeliaPhotoRequest(explicitMediaRequestText)) {
                         try {
-                            await sendCeliaPhoto(celia, chatId, message, config, senderJid, isMultipleCeliaPhotosRequest(text));
+                            await sendCeliaPhoto(celia, chatId, message, config, senderJid, isMultipleCeliaPhotosRequest(explicitMediaRequestText));
                         } catch (error) {
                             console.error('[Célia DM] Envoi des photos impossible:', error.message);
                             await celia.sendMessage(chatId, { text: 'Je n’ai pas réussi à envoyer mes photos.' }, { quoted: message });
@@ -2146,6 +2149,9 @@ export default function setupCeliaAIHandler(celia, config) {
             const imageMessage = groupContent.imageMessage;
             const stickerMessage = groupContent.stickerMessage;
             const videoMessage = groupContent.videoMessage;
+            // Les descriptions IA d’images et de stickers ne sont jamais des
+            // demandes de photo adressées à Célia.
+            const explicitMediaRequestText = text;
             const groupMemoryMediaType = videoMessage ? 'vidéo' : imageMessage ? 'image' : '';
             const botJids = getBotJids(celia);
             if (!botJids.size) continue;
@@ -2250,8 +2256,8 @@ export default function setupCeliaAIHandler(celia, config) {
                 }
                 continue;
             }
-            if (triggered && isCeliaPhotoRequest(text)) {
-                try { await sendCeliaPhoto(celia, groupId, message, config, senderJid, isMultipleCeliaPhotosRequest(text)); }
+            if (triggered && isCeliaPhotoRequest(explicitMediaRequestText)) {
+                try { await sendCeliaPhoto(celia, groupId, message, config, senderJid, isMultipleCeliaPhotosRequest(explicitMediaRequestText)); }
                 catch (error) {
                     console.error('[Célia groupe] Envoi de photos impossible:', error.message);
                     await celia.sendMessage(groupId, { text: 'Je n’ai pas réussi à envoyer les photos.' }, { quoted: message }).catch(() => {});
