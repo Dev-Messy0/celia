@@ -2048,7 +2048,13 @@ export default function setupCeliaAIHandler(celia, config) {
             await rememberNoInsultsPreference(senderJid, text);
 
             const explicitAudioRequest = isExplicitAudioReplyRequest(text);
-            if (!triggered && !explicitAudioRequest) {
+            const now = Date.now();
+            const responseCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90_000;
+            const randomEligible = !triggered && !explicitAudioRequest
+                && now - (lastResponses.get(groupId) || 0) >= responseCooldown
+                && now - (lastAuthorResponses.get(senderJid) || 0) >= responseCooldown
+                && Math.random() < (config.RANDOM_GROUP_REPLY_CHANCE ?? 0.1);
+            if (!triggered && !explicitAudioRequest && !randomEligible) {
                 const previousHistory = await loadConversationHistory(groupId);
                 await saveConversationHistory(groupId, [...previousHistory, {
                     role: 'user', parts: [{ text: `${speaker}: ${text}` }], senderJid,
@@ -2086,9 +2092,6 @@ export default function setupCeliaAIHandler(celia, config) {
                 }
             }
 
-            const now = Date.now();
-            const responseCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90000;
-            if (!triggered && !explicitAudioRequest && now - (lastResponses.get(groupId) || 0) < responseCooldown) continue;
             lastResponses.set(groupId, now);
             if (senderJid) lastAuthorResponses.set(senderJid, now);
 
