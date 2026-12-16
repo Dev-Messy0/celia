@@ -121,7 +121,7 @@ function avoidInsultInReply(answer, preference) {
 }
 
 async function generateReplyWhenAvailable(prompt, history, speaker, messageText, config, isCurrent = () => true) {
-    let retryDelayMs = 5_000;
+    let retryDelayMs = 2_000;
     while (true) {
         if (!isCurrent()) return null;
         try {
@@ -132,7 +132,7 @@ async function generateReplyWhenAvailable(prompt, history, speaker, messageText,
             if (!isCurrent()) return null;
             console.warn(`[Célia IA] Service indisponible; nouvel essai dans ${Math.round(retryDelayMs / 1000)} s.`);
             await new Promise(resolve => setTimeout(resolve, retryDelayMs));
-            retryDelayMs = Math.min(retryDelayMs * 2, 60_000);
+            retryDelayMs = Math.min(retryDelayMs * 2, 15_000);
         }
     }
 }
@@ -1894,7 +1894,7 @@ export default function setupCeliaAIHandler(celia, config) {
                             const history = await loadConversationHistory(historyKey);
                             const explicitAudioRequest = isExplicitAudioReplyRequest(text);
                             const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
-                            await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', chatId);
+                            await celia.sendPresenceUpdate('paused', chatId);
                             const dmPrompt = `${prompt}\n\nCONVERSATION PRIVÉE APRÈS INSCRIPTION\nCette personne s’est inscrite explicitement aux échanges privés. Tu peux répondre normalement à ses DM. Ne lui demande pas une autorisation supplémentaire, ne la menace pas de blocage et ne prétends pas que les DM sont interdits. Garde ta personnalité habituelle.${relationship.context ? `\n\nREPÈRE DE RELATION : ${relationship.context}` : ''}`;
                             const dmMessageText = `${text}${await ownMessageReference(message, text, history, celia)}`;
                             const userTurn = {
@@ -2121,7 +2121,7 @@ export default function setupCeliaAIHandler(celia, config) {
                 await saveConversationHistory(groupId, [...history, userTurn].slice(-MAX_HISTORY));
                 if (groupMemoryMediaType) scheduleMediaMemoryRedaction(groupId, messageId, speaker, groupMemoryMediaType);
                 const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
-                await celia.sendPresenceUpdate(wantsAudio ? 'recording' : 'composing', groupId);
+                await celia.sendPresenceUpdate('paused', groupId);
                 const generatedAnswer = await generateReplyWhenAvailable(prompt, history, speaker, messageForModel, config, isCurrent);
                 const answer = avoidInsultInReply(generatedAnswer, relationship.avoidInsults);
                 if (!answer || !isCurrent() || (!triggered && !explicitAudioRequest && /^\[SKIP\]$/i.test(answer.trim()))) {
