@@ -2153,8 +2153,8 @@ export default function setupCeliaAIHandler(celia, config) {
             const senderJid = normalizeJid(messageInfo.sender || message.key.participantAlt || message.key.participant || '');
             const ownerInGroup = checkIsOwner(senderJid, senderJid.split('@')[0], message, celia);
             const triggered = ownerInGroup || isTriggered(message, text, botJids);
-            const randomChance = config.RANDOM_GROUP_REPLY_CHANCE ?? 0.035;
-            const authorCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90000;
+            const randomChance = config.RANDOM_GROUP_REPLY_CHANCE ?? 0.25;
+            const authorCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 60000;
             if (triggered && isImageCreationRequest(text)) {
                 try {
                     await handleImageCreationRequest(celia, groupId, message, text, config);
@@ -2212,13 +2212,25 @@ export default function setupCeliaAIHandler(celia, config) {
             recentGroupMessages.set(groupId, recent.slice(-12));
             await rememberNoInsultsPreference(senderJid, text);
 
+            // Les commandes de groupe doivent être traitées même si le message
+            // ne contient pas le nom ou la mention de Célia. Elles ne modifient
+            // que le réglage demandé et ne mettent jamais les réponses en pause.
+            if (adminIntent(text)) {
+                try {
+                    if (await handleAdminIntent(celia, message, text, [...botJids][0])) continue;
+                } catch (error) {
+                    console.error('[Célia groupe] Vérification de commande impossible:', error.message);
+                    await celia.sendMessage(groupId, { text: 'Je n’ai pas pu vérifier les droits ou faire cette action.' }, { quoted: message });
+                    continue;
+                }
+            }
+
             const explicitAudioRequest = isExplicitAudioReplyRequest(text);
             const now = Date.now();
-            const responseCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 90_000;
             const randomEligible = !triggered && !explicitAudioRequest
-                && now - (lastResponses.get(groupId) || 0) >= responseCooldown
-                && now - (lastAuthorResponses.get(senderJid) || 0) >= responseCooldown
-                && Math.random() < (config.RANDOM_GROUP_REPLY_CHANCE ?? 0.1);
+                && now - (lastResponses.get(groupId) || 0) >= authorCooldown
+                && now - (lastAuthorResponses.get(senderJid) || 0) >= authorCooldown
+                && Math.random() < randomChance;
             if (!triggered && !explicitAudioRequest && !randomEligible) {
                 const previousHistory = await loadConversationHistory(groupId);
                 await saveConversationHistory(groupId, [...previousHistory, {
@@ -2245,16 +2257,6 @@ export default function setupCeliaAIHandler(celia, config) {
                     await celia.sendMessage(groupId, { text: 'Je n’ai pas réussi à envoyer les photos.' }, { quoted: message }).catch(() => {});
                 }
                 continue;
-            }
-
-            if (triggered) {
-                try {
-                    if (await handleAdminIntent(celia, message, text, [...botJids][0])) continue;
-                } catch (error) {
-                    console.error('[Célia groupe] Vérification de commande impossible:', error.message);
-                    await celia.sendMessage(groupId, { text: 'Je n’ai pas pu vérifier les droits ou faire cette action.' }, { quoted: message });
-                    continue;
-                }
             }
 
             lastResponses.set(groupId, now);
