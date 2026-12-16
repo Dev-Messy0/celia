@@ -38,6 +38,7 @@ const diagnostics = global.celiaDiagnostics ||= {
 };
 const ownMessagesPath = fileURLToPath(new URL('./data/celia-own-messages.txt', import.meta.url));
 let ownMessagesLoaded;
+const outboundEditWindows = new WeakMap();
 const attachedCeliaSockets = new WeakSet();
 // Keep twenty complete user/assistant exchanges so callbacks and older turns
 // stay available without sending an unbounded transcript to the model.
@@ -78,14 +79,32 @@ function correctObviousWritingSlip(value) {
         .trim();
 }
 
+function getOutboundEditWindow(celia, chatId) {
+    let chats = outboundEditWindows.get(celia);
+    if (!chats) {
+        chats = new Map();
+        outboundEditWindows.set(celia, chats);
+    }
+    let window = chats.get(chatId);
+    if (!window) {
+        window = { sentSinceEdit: 0 };
+        chats.set(chatId, window);
+    }
+    return window;
+}
+
 async function editIfObviousWritingSlip(celia, chatId, sentMessage, text) {
     const corrected = correctObviousWritingSlip(text);
-    if (corrected === String(text || '').trim() || !sentMessage?.key?.id) return corrected;
+    const original = String(text || '').trim();
+    const editWindow = getOutboundEditWindow(celia, chatId);
+    if (corrected === original || !sentMessage?.key?.id || editWindow.sentSinceEdit < 10) return original;
     try {
         await new Promise(resolve => setTimeout(resolve, 900));
         await celia.sendMessage(chatId, { text: corrected, edit: sentMessage.key });
+        editWindow.sentSinceEdit = 0;
     } catch (error) {
         console.warn('[Célia] Correction du message impossible:', error.message);
+        return original;
     }
     return corrected;
 }
@@ -373,19 +392,20 @@ async function rememberOwnMessage(text) {
 }
 
 async function ownMessageReference(message, text, history, celia) {
-    await loadOwnMessages();
     const ownJids = getBotJids(celia);
     const quoted = getQuotedMessage(message);
-    const quotedSender = normalizeJid(quoted?.sender || getContext(message).participant);
+    const quotedSender = normalizeJid(quoted?.sender || '');
     const quotedOwnMessage = quotedSender && ownJids.has(quotedSender);
     const normalizeText = value => String(value || '').toLocaleLowerCase('fr').normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
     const current = normalizeText(text);
-    const matchesHistory = current && (knownOwnMessages.has(current) || (history || []).some(item => item.role === 'model'
-        && (item.parts || []).some(part => normalizeText(part.text) === current)));
-    if (!quotedOwnMessage && !matchesHistory) return '';
-    const source = quotedOwnMessage ? 'Tu avais envoyé le message cité.' : 'Ce texte correspond à un ancien message que tu avais envoyé.';
-    return `\n\nCONTEXTE IMPORTANT : ${source} La personne te le renvoie maintenant. Reconnais que ce sont tes propres mots et réponds naturellement à ce sujet; ne répète pas le message comme s’il venait de la personne.`;
+    const matchesRecentOwnMessage = current && (history || []).slice(-12).some(item => item.role === 'model'
+        && (item.parts || []).some(part => normalizeText(part.text) === current));
+    if (!quotedOwnMessage && !matchesRecentOwnMessage) return '';
+    const source = quotedOwnMessage
+        ? 'la personne répond à un message que tu as réellement envoyé et cité juste au-dessus'
+        : 'la personne reprend exactement un de tes derniers messages dans cette conversation';
+    return `\n\nCONTEXTE IMPORTANT : ${source}. Réponds à sa réaction sans lui attribuer tes propres mots.`;
 }
 
 function getReactionForMessage(text = '') {
@@ -1291,7 +1311,9 @@ export default function setupCeliaAIHandler(celia, config) {
         celia.sendMessage = async (jid, content, options) => {
             const outbound = trackOutboundText(celia, jid, content);
             try {
-                return await sendMessage(jid, content, options);
+                const result = await sendMessage(jid, content, options);
+                if (!content?.edit) getOutboundEditWindow(celia, jid).sentSinceEdit += 1;
+                return result;
             } catch (error) {
                 if (outbound) {
                     const entries = ownOutboundTexts.get(celia) || [];
