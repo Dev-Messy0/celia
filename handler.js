@@ -175,15 +175,17 @@ function avoidInsultInReply(answer, preference) {
     return 'D’accord, je fais attention à ma façon de te parler. Dis-moi ce que tu voulais me dire.';
 }
 
-async function generateReplyWhenAvailable(prompt, history, speaker, messageText, config, isCurrent = () => true) {
+async function generateReplyWhenAvailable(prompt, history, speaker, messageText, config, isCurrent = () => true, maxAttempts = Infinity) {
     let retryDelayMs = 2_000;
+    let attempts = 0;
     while (true) {
         if (!isCurrent()) return null;
+        attempts += 1;
         try {
             const answer = await generateReply(prompt, history, speaker, messageText, config);
             return isCurrent() ? answer : null;
         } catch (error) {
-            if (!isGeminiServiceError(error)) throw error;
+            if (!isGeminiServiceError(error) || attempts >= maxAttempts) throw error;
             if (!isCurrent()) return null;
             console.warn(`[Célia IA] Service indisponible; nouvel essai dans ${Math.round(retryDelayMs / 1000)} s.`);
             await new Promise(resolve => setTimeout(resolve, retryDelayMs));
@@ -412,7 +414,8 @@ function isTriggered(message, text, botJids) {
     const matchesBot = jid => botIds.has(normalizeJid(jid));
     const mentionsBot = (context.mentionedJid || []).some(matchesBot);
     const repliedToBot = [context.participant, context.participantAlt].filter(Boolean).some(matchesBot);
-    const nameCalled = /(?:^|[^\p{L}\p{N}_])@?c[eé]lia(?:$|[^\p{L}\p{N}_])/iu.test(text);
+    const normalizedText = String(text || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const nameCalled = /(?:^|[^\p{L}\p{N}_])@?celia(?:$|[^\p{L}\p{N}_])/iu.test(normalizedText);
     return mentionsBot || repliedToBot || nameCalled;
 }
 
@@ -2121,7 +2124,11 @@ export default function setupCeliaAIHandler(celia, config) {
                             // Keep the former behavior: randomly voice substantial
                             // replies, but don't spend a TTS request on tiny answers.
                             const sendAsAudio = explicitAudioRequest || (reply.length >= 18 && wantsAudio);
-                            const audio = sendAsAudio ? await generateVoice(reply, config, 45_000) : null;
+                            let audio = null;
+                            if (sendAsAudio) {
+                                try { audio = await generateVoice(reply, config, 45_000); }
+                                catch (error) { console.error('[Célia TTS DM] Synthèse impossible; envoi du texte:', error.message); }
+                            }
                             if (!isCurrent()) {
                                 await celia.sendPresenceUpdate('paused', chatId);
                                 return;
@@ -2314,6 +2321,7 @@ export default function setupCeliaAIHandler(celia, config) {
             lastResponses.set(groupId, now);
             if (senderJid) lastAuthorResponses.set(senderJid, now);
 
+            let groupReplyDelivered = false;
             await enqueueReply(groupId, async isCurrent => {
             try {
                 diagnostics.aiAttempts += 1;
@@ -2342,7 +2350,7 @@ export default function setupCeliaAIHandler(celia, config) {
                 if (groupMemoryMediaType) scheduleMediaMemoryRedaction(groupId, messageId, speaker, groupMemoryMediaType);
                 const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
                 await celia.sendPresenceUpdate('composing', groupId);
-                const generatedAnswer = await generateReplyWhenAvailable(prompt, history, speaker, messageForModel, config, isCurrent);
+                const generatedAnswer = await generateReplyWhenAvailable(prompt, history, speaker, messageForModel, config, isCurrent, 2);
                 const candidateAnswer = avoidInsultInReply(generatedAnswer, relationship.avoidInsults);
                 const answer = !candidateAnswer || /^\[SKIP\]$/i.test(String(candidateAnswer).trim())
                     ? (text ? 'Je vois ce que tu veux dire.' : 'Bien reçu.')
@@ -2354,7 +2362,11 @@ export default function setupCeliaAIHandler(celia, config) {
                 }
                 const trimmedAnswer = limitReplyLength(answer, config.MAX_REPLY_CHARACTERS);
                 const sendAsAudio = explicitAudioRequest || (trimmedAnswer.length >= 18 && wantsAudio);
-                const audio = sendAsAudio ? await generateVoice(trimmedAnswer, config, 45_000) : null;
+                let audio = null;
+                if (sendAsAudio) {
+                    try { audio = await generateVoice(trimmedAnswer, config, 45_000); }
+                    catch (error) { console.error('[Célia TTS groupe] Synthèse impossible; envoi du texte:', error.message); }
+                }
                 if (!isCurrent()) {
                     await celia.sendPresenceUpdate('paused', groupId);
                     return;
@@ -2366,12 +2378,14 @@ export default function setupCeliaAIHandler(celia, config) {
                     await celia.sendMessage(groupId, opusAudio
                         ? { audio: opusAudio, mimetype: 'audio/ogg; codecs=opus', ptt: true }
                         : { audio, mimetype: 'audio/wav', ptt: false }, { quoted: message });
+                    groupReplyDelivered = true;
                 } else {
                     await celia.sendPresenceUpdate('composing', groupId);
                     const fallbackText = explicitAudioRequest
                         ? `${trimmedAnswer}\n\nJe n’ai pas réussi à joindre l’audio cette fois.`
                         : trimmedAnswer;
                     const sentReply = await celia.sendMessage(groupId, { text: fallbackText }, { quoted: message });
+                    groupReplyDelivered = true;
                     finalAnswer = await editIfObviousWritingSlip(celia, groupId, sentReply, fallbackText);
                 }
                 diagnostics.repliesSent += 1;
@@ -2401,6 +2415,13 @@ export default function setupCeliaAIHandler(celia, config) {
                 diagnostics.lastStage = 'group_reply_error';
                 await celia.sendPresenceUpdate('paused', groupId).catch(() => {});
                 console.error('[Célia IA] Erreur de réponse:', error.message);
+                if (!groupReplyDelivered) {
+                    await celia.sendMessage(groupId, {
+                        text: 'Je suis là. Redis-moi ça en quelques mots.',
+                    }, { quoted: message }).catch(sendError => {
+                        console.error('[Célia groupe] Envoi de secours impossible:', sendError.message);
+                    });
+                }
             }
             });
         }
