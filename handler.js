@@ -207,7 +207,9 @@ function getGeminiApiKeys(config, purpose = 'chat') {
         : purpose === 'analysis'
             ? allKeys.slice(chatCount, ttsStart)
             : allKeys.slice(0, chatCount);
-    return selected.length ? selected : allKeys;
+    // Garder les clés réservées à leur tâche en priorité, puis essayer les
+    // autres clés si leur quota ou leur autorisation est épuisé.
+    return [...selected, ...allKeys.filter(key => !selected.includes(key))];
 }
 
 function hasGeminiApiKey(config) {
@@ -2220,6 +2222,11 @@ export default function setupCeliaAIHandler(celia, config) {
                         diagnostics.lastStage = 'dm_reply_error';
                         await celia.sendPresenceUpdate('paused', chatId).catch(() => {});
                         console.error('[Célia DM] Erreur de réponse:', error.message);
+                        await celia.sendMessage(chatId, {
+                            text: 'J’ai eu un souci en préparant ma réponse. Réessaie dans un instant.',
+                        }, { quoted: message }).catch(sendError => {
+                            console.error('[Célia DM] Envoi du message d’erreur impossible:', sendError.message);
+                        });
                     }
                 } catch (error) {
                     diagnostics.lastStage = 'dm_registration_error';
@@ -2479,8 +2486,13 @@ export default function setupCeliaAIHandler(celia, config) {
                 diagnostics.lastStage = 'group_reply_error';
                 await celia.sendPresenceUpdate('paused', groupId).catch(() => {});
                 console.error('[Célia IA] Erreur de réponse:', error.message);
-                // Ne pas remplacer une vraie erreur Gemini par une phrase
-                // passe-partout qui donne l'impression d'une réponse normale.
+                if (!groupReplyDelivered) {
+                    await celia.sendMessage(groupId, {
+                        text: 'J’ai eu un souci en préparant ma réponse. Réessaie dans un instant.',
+                    }, { quoted: message }).catch(sendError => {
+                        console.error('[Célia groupe] Envoi du message d’erreur impossible:', sendError.message);
+                    });
+                }
             }
             });
         }
