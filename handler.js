@@ -20,7 +20,6 @@ const recentGroupMessages = new Map();
 const lastStatusComments = new Map();
 const seenMessages = new Set();
 const replyQueues = new Map();
-const latestReplyTickets = new Map();
 const lastGroupReactions = new Map();
 const pendingDmFollowups = new Map();
 const dmFollowupTimers = new Map();
@@ -39,7 +38,10 @@ const diagnostics = global.celiaDiagnostics ||= {
     lastStage: 'starting', lastErrorAt: null, lastErrorName: null,
 };
 const ownMessagesPath = fileURLToPath(new URL('./data/celia-own-messages.txt', import.meta.url));
+const messageCursorsPath = fileURLToPath(new URL('./data/celia-message-cursors.json', import.meta.url));
 let ownMessagesLoaded;
+let messageCursorsPromise;
+let messageCursorWriteQueue = Promise.resolve();
 const outboundEditWindows = new WeakMap();
 const attachedCeliaSockets = new WeakSet();
 // Keep twenty complete user/assistant exchanges so callbacks and older turns
@@ -50,9 +52,9 @@ const MEMORY_MAX_CHARS = 1200;
 let geminiKeyCursor = 0;
 
 async function enqueueReply(chatId, task) {
-    const ticket = (latestReplyTickets.get(chatId) || 0) + 1;
-    latestReplyTickets.set(chatId, ticket);
-    const isCurrent = () => latestReplyTickets.get(chatId) === ticket;
+    // FIFO: garder chaque message entrant dans la file, notamment ceux reçus
+    // pendant une reconnexion, au lieu d’annuler les réponses plus anciennes.
+    const isCurrent = () => true;
     const previous = replyQueues.get(chatId) || Promise.resolve();
     const execution = previous.catch(() => {}).then(() => isCurrent() ? task(isCurrent) : undefined);
     replyQueues.set(chatId, execution);
@@ -60,8 +62,58 @@ async function enqueueReply(chatId, task) {
         return await execution;
     } finally {
         if (replyQueues.get(chatId) === execution) replyQueues.delete(chatId);
-        if (isCurrent() && !replyQueues.has(chatId)) latestReplyTickets.delete(chatId);
     }
+}
+
+async function loadMessageCursors() {
+    if (!messageCursorsPromise) {
+        messageCursorsPromise = readFile(messageCursorsPath, 'utf8')
+            .then(JSON.parse)
+            .catch(error => {
+                if (error.code === 'ENOENT') return {};
+                console.error('[Célia messages] Lecture du curseur impossible:', error.message);
+                return {};
+            });
+    }
+    return messageCursorsPromise;
+}
+
+async function shouldSkipReplayedAppend(chatId, message, type) {
+    const timestamp = Number(message.messageTimestamp?.toString?.() || message.messageTimestamp || 0);
+    if (!timestamp) return false;
+    const cursors = await loadMessageCursors();
+    const messageId = String(message.key?.id || '');
+    const previous = cursors[chatId];
+    const isAppend = type === 'append';
+    const ageSeconds = Date.now() / 1000 - timestamp;
+    const isOldFirstSync = isAppend && !previous && (ageSeconds > 120 || ageSeconds < -60);
+    const alreadyPassed = previous && (timestamp < previous.timestamp
+        || (timestamp === previous.timestamp && previous.ids?.includes(messageId)));
+    const skip = Boolean(isOldFirstSync || alreadyPassed);
+
+    if (!previous || timestamp > previous.timestamp) {
+        cursors[chatId] = { timestamp, ids: messageId ? [messageId] : [], updatedAt: Date.now() };
+    } else if (timestamp === previous.timestamp && messageId && !previous.ids?.includes(messageId)) {
+        previous.ids = [...(previous.ids || []), messageId].slice(-300);
+        previous.updatedAt = Date.now();
+    }
+    const chats = Object.keys(cursors);
+    if (chats.length > 500) {
+        chats.sort((left, right) => (cursors[left].updatedAt || 0) - (cursors[right].updatedAt || 0));
+        for (const staleChat of chats.slice(0, chats.length - 500)) delete cursors[staleChat];
+    }
+    messageCursorWriteQueue = messageCursorWriteQueue.catch(() => {}).then(async () => {
+        await mkdir(path.dirname(messageCursorsPath), { recursive: true });
+        const temporaryPath = `${messageCursorsPath}.tmp`;
+        await writeFile(temporaryPath, JSON.stringify(cursors));
+        await rename(temporaryPath, messageCursorsPath);
+    });
+    try {
+        await messageCursorWriteQueue;
+    } catch (error) {
+        console.error('[Célia messages] Sauvegarde du curseur impossible:', error.message);
+    }
+    return skip;
 }
 
 function limitReplyLength(value, limit = 180) {
@@ -1729,13 +1781,10 @@ export default function setupCeliaAIHandler(celia, config) {
             seenMessages.add(dedupeKey);
             if (seenMessages.size > 5000) seenMessages.clear();
 
-            // On marque les anciens messages synchronisés comme lus, mais on ne
-            // répond pas rétroactivement à un historique reçu après reconnexion.
-            if (type === 'append') {
-                const timestamp = Number(message.messageTimestamp?.toString?.() || message.messageTimestamp || 0);
-                const ageSeconds = timestamp ? Date.now() / 1000 - timestamp : Infinity;
-                if (ageSeconds > 120 || ageSeconds < -60) continue;
-            }
+            // L'append contient parfois les messages reçus pendant la coupure.
+            // Le curseur durable écarte l'historique déjà traité et conserve ce
+            // qui est arrivé depuis le dernier message vu avant la déconnexion.
+            if (await shouldSkipReplayedAppend(chatId, message, type)) continue;
 
             const extractedText = getMessageText(message.message).trim();
             let text = extractedText || (/^\[[^\]]+\]$/.test(messageInfo.body) ? '' : String(messageInfo.body || '').trim());
@@ -1967,8 +2016,6 @@ export default function setupCeliaAIHandler(celia, config) {
                             console.error('[Célia DM] Lecture image ou autocollant impossible:', error.message);
                         }
                     }
-                    if ((dmImage || dmSticker)
-                        && Math.random() >= (config.DM_IMAGE_COMMENT_CHANCE ?? 0.68)) continue;
                     if (isCeliaVideoRequest(text)) {
                         try { await sendCeliaVideo(celia, chatId, message, config, senderJid); }
                         catch (error) {
@@ -2033,6 +2080,7 @@ export default function setupCeliaAIHandler(celia, config) {
                     if (!text) continue;
 
                     try {
+                        let dmReplyDelivered = false;
                         diagnostics.aiAttempts += 1;
                         diagnostics.lastStage = 'dm_ai_generation';
                         const historyKey = `dm:${registeredContact.jid}`;
@@ -2054,8 +2102,11 @@ export default function setupCeliaAIHandler(celia, config) {
                             await saveConversationHistory(historyKey, [...history, userTurn].slice(-MAX_HISTORY));
                             if (dmMemoryMediaType) scheduleMediaMemoryRedaction(historyKey, messageId, speaker, dmMemoryMediaType);
                             const generatedAnswer = await generateReplyWhenAvailable(dmPrompt, history, speaker, dmMessageText, config, isCurrent);
-                            const answer = avoidInsultInReply(generatedAnswer, relationship.avoidInsults);
-                            if (!answer || !isCurrent()) {
+                            const candidateAnswer = avoidInsultInReply(generatedAnswer, relationship.avoidInsults);
+                            const answer = !candidateAnswer || /^\[SKIP\]$/i.test(String(candidateAnswer).trim())
+                                ? 'Je t’ai bien lu. Tu peux m’en dire un peu plus ?'
+                                : candidateAnswer;
+                            if (!isCurrent()) {
                                 await celia.sendPresenceUpdate('paused', chatId);
                                 return;
                             }
@@ -2075,12 +2126,14 @@ export default function setupCeliaAIHandler(celia, config) {
                                 sentReply = await celia.sendMessage(chatId, opusAudio
                                     ? { audio: opusAudio, mimetype: 'audio/ogg; codecs=opus', ptt: true }
                                     : { audio, mimetype: 'audio/wav', ptt: false }, { quoted: message });
+                                dmReplyDelivered = true;
                             } else {
                                 await celia.sendPresenceUpdate('composing', chatId);
                                 const fallbackText = explicitAudioRequest
                                     ? `${reply}\n\nJe n’ai pas réussi à joindre l’audio cette fois.`
                                     : reply;
                                 sentReply = await celia.sendMessage(chatId, { text: fallbackText }, { quoted: message });
+                                dmReplyDelivered = true;
                                 reply = await editIfObviousWritingSlip(celia, chatId, sentReply, fallbackText);
                             }
                             diagnostics.repliesSent += 1;
@@ -2108,6 +2161,7 @@ export default function setupCeliaAIHandler(celia, config) {
                         diagnostics.lastStage = 'dm_reply_error';
                         await celia.sendPresenceUpdate('paused', chatId).catch(() => {});
                         console.error('[Célia DM] Erreur de réponse:', error.message);
+                        if (!dmReplyDelivered) await celia.sendMessage(chatId, { text: 'J’ai bien reçu ton message, mais j’ai eu un souci pour le traiter. Tu peux me le renvoyer ?' }, { quoted: message }).catch(() => {});
                     }
                 } catch (error) {
                     diagnostics.lastStage = 'dm_registration_error';
@@ -2159,8 +2213,6 @@ export default function setupCeliaAIHandler(celia, config) {
             const senderJid = normalizeJid(messageInfo.sender || message.key.participantAlt || message.key.participant || '');
             const ownerInGroup = checkIsOwner(senderJid, senderJid.split('@')[0], message, celia);
             const triggered = ownerInGroup || isTriggered(message, text, botJids);
-            const randomChance = config.RANDOM_GROUP_REPLY_CHANCE ?? 0.25;
-            const authorCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 60000;
             if (triggered && isImageCreationRequest(text)) {
                 try {
                     await handleImageCreationRequest(celia, groupId, message, text, config);
@@ -2212,6 +2264,7 @@ export default function setupCeliaAIHandler(celia, config) {
                 }
             }
             if (!text) text = stickerMessage ? 'Un membre a envoyé un sticker.' : imageMessage ? 'Un membre a partagé une image dans le groupe.' : '';
+            if (!text && !videoMessage) continue;
             const speaker = ownerInGroup ? 'Messy, le propriétaire de Célia' : message.pushName || senderJid.split('@')[0] || 'Membre';
             const recent = recentGroupMessages.get(groupId) || [];
             recent.push(`${speaker} [${senderJid}]: ${text}`);
@@ -2233,20 +2286,6 @@ export default function setupCeliaAIHandler(celia, config) {
 
             const explicitAudioRequest = isExplicitAudioReplyRequest(text);
             const now = Date.now();
-            const randomEligible = !triggered && !explicitAudioRequest
-                && now - (lastResponses.get(groupId) || 0) >= authorCooldown
-                && now - (lastAuthorResponses.get(senderJid) || 0) >= authorCooldown
-                && Math.random() < randomChance;
-            if (!triggered && !explicitAudioRequest && !randomEligible) {
-                const previousHistory = await loadConversationHistory(groupId);
-                await saveConversationHistory(groupId, [...previousHistory, {
-                    role: 'user', parts: [{ text: `${speaker}: ${text}` }], senderJid,
-                    ...(groupMemoryMediaType ? { mediaRef: messageId, mediaType: groupMemoryMediaType } : {}),
-                }].slice(-MAX_HISTORY));
-                diagnostics.groupIgnored += 1;
-                diagnostics.lastStage = 'group_not_triggered';
-                continue;
-            }
 
             if (triggered && isCeliaVideoRequest(text)) {
                 try { await sendCeliaVideo(celia, groupId, message, config, senderJid); }
@@ -2268,6 +2307,7 @@ export default function setupCeliaAIHandler(celia, config) {
             lastResponses.set(groupId, now);
             if (senderJid) lastAuthorResponses.set(senderJid, now);
 
+            let groupReplyDelivered = false;
             await enqueueReply(groupId, async isCurrent => {
             try {
                 diagnostics.aiAttempts += 1;
@@ -2287,9 +2327,7 @@ export default function setupCeliaAIHandler(celia, config) {
                     ? `CONTEXTE RÉCENT DU GROUPE (ordre chronologique; ces messages ne te sont pas tous adressés) :\n${recentContext.join('\n')}\n\n`
                     : '';
                 const relationship = await updateRelationshipMemory(senderJid, text);
-                const messageForModel = triggered
-                    ? `${groupContext}${relationship.context ? `REPÈRE DE RELATION : ${relationship.context}\n` : ''}MESSAGE ACTUEL ADRESSÉ À CÉLIA : ${text}${ownReference}`
-                    : `${groupContext}${relationship.context ? `REPÈRE DE RELATION : ${relationship.context}\n` : ''}MESSAGE ACTUEL : ${text}${ownReference}\n\nTu n’es pas obligée de répondre à ce message. Réponds seulement si une intervention courte et naturelle convient; sinon réponds exactement [SKIP].`;
+                const messageForModel = `${groupContext}${relationship.context ? `REPÈRE DE RELATION : ${relationship.context}\n` : ''}MESSAGE ACTUEL DU GROUPE À TRAITER : ${text}${ownReference}\n\nRéponds à ce message par une intervention courte et pertinente. Ne laisse pas le message sans réponse.`;
                 const userTurn = {
                     role: 'user', parts: [{ text: `${speaker}: ${text}` }], senderJid,
                     ...(groupMemoryMediaType ? { mediaRef: messageId, mediaType: groupMemoryMediaType } : {}),
@@ -2299,8 +2337,11 @@ export default function setupCeliaAIHandler(celia, config) {
                 const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
                 await celia.sendPresenceUpdate('paused', groupId);
                 const generatedAnswer = await generateReplyWhenAvailable(prompt, history, speaker, messageForModel, config, isCurrent);
-                const answer = avoidInsultInReply(generatedAnswer, relationship.avoidInsults);
-                if (!answer || !isCurrent() || (!triggered && !explicitAudioRequest && /^\[SKIP\]$/i.test(answer.trim()))) {
+                const candidateAnswer = avoidInsultInReply(generatedAnswer, relationship.avoidInsults);
+                const answer = !candidateAnswer || /^\[SKIP\]$/i.test(String(candidateAnswer).trim())
+                    ? (text ? 'Je vois ce que tu veux dire.' : 'Bien reçu.')
+                    : candidateAnswer;
+                if (!answer || !isCurrent()) {
                     diagnostics.lastStage = 'group_ai_skipped';
                     await celia.sendPresenceUpdate('paused', groupId);
                     return;
@@ -2319,12 +2360,14 @@ export default function setupCeliaAIHandler(celia, config) {
                     await celia.sendMessage(groupId, opusAudio
                         ? { audio: opusAudio, mimetype: 'audio/ogg; codecs=opus', ptt: true }
                         : { audio, mimetype: 'audio/wav', ptt: false }, { quoted: message });
+                    groupReplyDelivered = true;
                 } else {
                     await celia.sendPresenceUpdate('composing', groupId);
                     const fallbackText = explicitAudioRequest
                         ? `${trimmedAnswer}\n\nJe n’ai pas réussi à joindre l’audio cette fois.`
                         : trimmedAnswer;
                     const sentReply = await celia.sendMessage(groupId, { text: fallbackText }, { quoted: message });
+                    groupReplyDelivered = true;
                     finalAnswer = await editIfObviousWritingSlip(celia, groupId, sentReply, fallbackText);
                 }
                 diagnostics.repliesSent += 1;
@@ -2354,6 +2397,7 @@ export default function setupCeliaAIHandler(celia, config) {
                 diagnostics.lastStage = 'group_reply_error';
                 await celia.sendPresenceUpdate('paused', groupId).catch(() => {});
                 console.error('[Célia IA] Erreur de réponse:', error.message);
+                if (!groupReplyDelivered) await celia.sendMessage(groupId, { text: 'J’ai bien reçu ton message, mais j’ai eu un souci pour le traiter. Tu peux me le renvoyer ?' }, { quoted: message }).catch(() => {});
             }
             });
         }
