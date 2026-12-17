@@ -2191,11 +2191,8 @@ export default function setupCeliaAIHandler(celia, config) {
                             } else {
                                 await celia.sendPresenceUpdate('composing', chatId);
                                 await waitForTypingDuration(reply, typingStartedAt);
-                                const fallbackText = explicitAudioRequest
-                                    ? `${reply}\n\nJe n’ai pas réussi à joindre l’audio cette fois.`
-                                    : reply;
-                                sentReply = await celia.sendMessage(chatId, { text: fallbackText }, { quoted: message });
-                                reply = await editIfObviousWritingSlip(celia, chatId, sentReply, fallbackText);
+                                sentReply = await celia.sendMessage(chatId, { text: reply }, { quoted: message });
+                                reply = await editIfObviousWritingSlip(celia, chatId, sentReply, reply);
                             }
                             diagnostics.repliesSent += 1;
                             diagnostics.lastStage = 'dm_reply_sent';
@@ -2222,11 +2219,6 @@ export default function setupCeliaAIHandler(celia, config) {
                         diagnostics.lastStage = 'dm_reply_error';
                         await celia.sendPresenceUpdate('paused', chatId).catch(() => {});
                         console.error('[Célia DM] Erreur de réponse:', error.message);
-                        await celia.sendMessage(chatId, {
-                            text: 'J’ai eu un souci en préparant ma réponse. Réessaie dans un instant.',
-                        }, { quoted: message }).catch(sendError => {
-                            console.error('[Célia DM] Envoi du message d’erreur impossible:', sendError.message);
-                        });
                     }
                 } catch (error) {
                     diagnostics.lastStage = 'dm_registration_error';
@@ -2383,7 +2375,6 @@ export default function setupCeliaAIHandler(celia, config) {
             lastResponses.set(groupId, now);
             if (senderJid) lastAuthorResponses.set(senderJid, now);
 
-            let groupReplyDelivered = false;
             await enqueueReply(groupId, async isCurrent => {
             try {
                 diagnostics.aiAttempts += 1;
@@ -2413,7 +2404,7 @@ export default function setupCeliaAIHandler(celia, config) {
                 const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
                 const typingStartedAt = Date.now();
                 await celia.sendPresenceUpdate('composing', groupId);
-                const generatedAnswer = await generateReplyWhenAvailable(prompt, history, speaker, messageForModel, config, isCurrent, 2);
+                const generatedAnswer = await generateReplyWhenAvailable(prompt, history, speaker, messageForModel, config, isCurrent);
                 const candidateAnswer = avoidInsultInReply(generatedAnswer, relationship.avoidInsults);
                 const answer = !candidateAnswer || /^\[SKIP\]$/i.test(String(candidateAnswer).trim())
                     ? (text ? 'Je vois ce que tu veux dire.' : 'Bien reçu.')
@@ -2448,16 +2439,11 @@ export default function setupCeliaAIHandler(celia, config) {
                     await celia.sendMessage(groupId, opusAudio
                         ? { audio: opusAudio, mimetype: 'audio/ogg; codecs=opus', ptt: true }
                         : { audio, mimetype: 'audio/wav', ptt: false }, { quoted: message });
-                    groupReplyDelivered = true;
                 } else {
                     await celia.sendPresenceUpdate('composing', groupId);
                     await waitForTypingDuration(trimmedAnswer, typingStartedAt);
-                    const fallbackText = explicitAudioRequest
-                        ? `${trimmedAnswer}\n\nJe n’ai pas réussi à joindre l’audio cette fois.`
-                        : trimmedAnswer;
-                    const sentReply = await celia.sendMessage(groupId, { text: fallbackText }, { quoted: message });
-                    groupReplyDelivered = true;
-                    finalAnswer = await editIfObviousWritingSlip(celia, groupId, sentReply, fallbackText);
+                    const sentReply = await celia.sendMessage(groupId, { text: trimmedAnswer }, { quoted: message });
+                    finalAnswer = await editIfObviousWritingSlip(celia, groupId, sentReply, trimmedAnswer);
                 }
                 diagnostics.repliesSent += 1;
                 diagnostics.lastStage = 'group_reply_sent';
@@ -2486,13 +2472,6 @@ export default function setupCeliaAIHandler(celia, config) {
                 diagnostics.lastStage = 'group_reply_error';
                 await celia.sendPresenceUpdate('paused', groupId).catch(() => {});
                 console.error('[Célia IA] Erreur de réponse:', error.message);
-                if (!groupReplyDelivered) {
-                    await celia.sendMessage(groupId, {
-                        text: 'J’ai eu un souci en préparant ma réponse. Réessaie dans un instant.',
-                    }, { quoted: message }).catch(sendError => {
-                        console.error('[Célia groupe] Envoi du message d’erreur impossible:', sendError.message);
-                    });
-                }
             }
             });
         }
