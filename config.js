@@ -15,6 +15,10 @@ const config = {
     "AQ.Ab8RN6JMMfA6VHYOdi8rpcaQ8r5i5Si1TRzkLLwO0uJxydhg7Q",
     "AQ.Ab8RN6IxQke0ynb6-yxehbJGVD75AqoXRvnnqkwCLTElp-nnDA"
   ],
+  // Les quatre premières clés servent aux réponses; les suivantes sont
+  // réservées à l'analyse. La dernière clé disponible sert à la voix.
+  GEMINI_CHAT_KEY_COUNT: 4,
+  GEMINI_TTS_KEY_COUNT: 1,
   GEMINI_MODEL: "gemini-3.5-flash-lite",
   GEMINI_MODEL_FALLBACKS: ["gemini-3.1-flash-lite"],
   GEMINI_IMAGE_MODEL: "gemini-nano-banana-3",

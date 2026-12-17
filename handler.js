@@ -194,19 +194,28 @@ async function generateReplyWhenAvailable(prompt, history, speaker, messageText,
     }
 }
 
-function getGeminiApiKeys(config) {
+function getGeminiApiKeys(config, purpose = 'chat') {
     const singular = Array.isArray(config.GEMINI_API_KEY) ? config.GEMINI_API_KEY : [config.GEMINI_API_KEY];
-    return [...new Set([...(Array.isArray(config.GEMINI_API_KEYS) ? config.GEMINI_API_KEYS : []), ...singular]
+    const allKeys = [...new Set([...(Array.isArray(config.GEMINI_API_KEYS) ? config.GEMINI_API_KEYS : []), ...singular]
         .filter(key => typeof key === 'string' && key.trim())
         .map(key => key.trim()))];
+    const chatCount = Math.max(1, Math.min(allKeys.length, Number(config.GEMINI_CHAT_KEY_COUNT) || 4));
+    const ttsCount = Math.max(0, Math.min(allKeys.length - chatCount, Number(config.GEMINI_TTS_KEY_COUNT) || 1));
+    const ttsStart = allKeys.length - ttsCount;
+    const selected = purpose === 'tts'
+        ? allKeys.slice(ttsStart)
+        : purpose === 'analysis'
+            ? allKeys.slice(chatCount, ttsStart)
+            : allKeys.slice(0, chatCount);
+    return selected.length ? selected : allKeys;
 }
 
 function hasGeminiApiKey(config) {
     return getGeminiApiKeys(config).length > 0;
 }
 
-async function fetchWithGeminiKeyFallback(url, options, config) {
-    const keys = getGeminiApiKeys(config);
+async function fetchWithGeminiKeyFallback(url, options, config, purpose = 'chat') {
+    const keys = getGeminiApiKeys(config, purpose);
     if (!keys.length) throw new Error('Clé Gemini absente de la configuration.');
 
     let lastResponse;
@@ -963,7 +972,7 @@ async function createOrEditImage(image, mimeType, prompt, config) {
                     response_format: { type: 'image', mime_type: 'image/png', image_size: '1K' },
                 }),
                 signal: controller.signal,
-            }, config);
+            }, config, 'analysis');
             if (!response.ok) {
                 const detail = (await response.text()).slice(0, 300);
                 lastError = new Error(`Génération d’image Gemini HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
@@ -1180,7 +1189,7 @@ async function transcribeAudio(audio, mimeType, config) {
                         generationConfig: { maxOutputTokens: 1200, temperature: 0.1 },
                     }),
                     signal: controller.signal,
-                }, config);
+                }, config, 'analysis');
             if (!response.ok) {
                 const detail = (await response.text()).slice(0, 300);
                 console.error(`[Célia transcription] ${model} HTTP ${response.status}: ${detail}`);
@@ -1215,6 +1224,7 @@ async function describeImage(image, mimeType, caption, config) {
             }),
         },
         config,
+        'analysis',
     );
     if (!response.ok) {
         console.error(`[Célia vision] Gemini HTTP ${response.status}`);
@@ -1460,7 +1470,7 @@ async function generateVoice(text, config, timeoutMs = 45_000) {
                     generation_config: { speech_config: [{ voice: config.GEMINI_TTS_VOICE || 'Leda' }] },
                 }),
                 signal: controller.signal,
-            }, config);
+            }, config, 'tts');
             if (!response.ok) {
                 const details = await response.text();
                 console.error(`[Célia TTS] ${model} HTTP ${response.status}: ${details.slice(0, 300)}`);
@@ -2260,7 +2270,7 @@ export default function setupCeliaAIHandler(celia, config) {
             // Une description produite par la vision ne doit jamais être prise
             // pour une mention de Célia. Seuls les mots réellement envoyés,
             // une mention WhatsApp ou une réponse à son message la déclenchent.
-            const triggered = isTriggered(message, explicitMediaRequestText, botJids);
+            const triggered = ownerInGroup || isTriggered(message, explicitMediaRequestText, botJids);
             if (triggered && isImageCreationRequest(text)) {
                 try {
                     await handleImageCreationRequest(celia, groupId, message, text, config);
@@ -2330,15 +2340,21 @@ export default function setupCeliaAIHandler(celia, config) {
                 }
             }
 
-            if (triggered && reactedToMessage) continue;
+            if (reactedToMessage && !triggered) continue;
 
-            if (!triggered) {
+            const now = Date.now();
+            const replyCooldown = config.RANDOM_GROUP_REPLY_COOLDOWN_MS ?? 60_000;
+            const randomEligible = !triggered
+                && Boolean(text)
+                && now - (lastResponses.get(groupId) || 0) >= replyCooldown
+                && now - (lastAuthorResponses.get(senderJid) || 0) >= replyCooldown
+                && Math.random() < (config.RANDOM_GROUP_REPLY_CHANCE ?? 0.25);
+            if (!triggered && !randomEligible) {
                 diagnostics.groupIgnored += 1;
                 continue;
             }
 
             const explicitAudioRequest = isExplicitAudioReplyRequest(text);
-            const now = Date.now();
 
             if (triggered && isCeliaVideoRequest(explicitMediaRequestText)) {
                 try { await sendCeliaVideo(celia, groupId, message, config, senderJid); }
@@ -2463,15 +2479,8 @@ export default function setupCeliaAIHandler(celia, config) {
                 diagnostics.lastStage = 'group_reply_error';
                 await celia.sendPresenceUpdate('paused', groupId).catch(() => {});
                 console.error('[Célia IA] Erreur de réponse:', error.message);
-                if (!groupReplyDelivered) {
-                    await celia.sendPresenceUpdate('composing', groupId).catch(() => {});
-                    await waitForTypingDuration('Je suis là. Redis-moi ça en quelques mots.', Date.now());
-                    await celia.sendMessage(groupId, {
-                        text: 'Je suis là. Redis-moi ça en quelques mots.',
-                    }, { quoted: message }).catch(sendError => {
-                        console.error('[Célia groupe] Envoi de secours impossible:', sendError.message);
-                    });
-                }
+                // Ne pas remplacer une vraie erreur Gemini par une phrase
+                // passe-partout qui donne l'impression d'une réponse normale.
             }
             });
         }
