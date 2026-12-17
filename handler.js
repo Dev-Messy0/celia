@@ -2016,7 +2016,13 @@ export default function setupCeliaAIHandler(celia, config) {
                             console.error('[Célia DM] Lecture image ou autocollant impossible:', error.message);
                         }
                     }
-                    if (isCeliaVideoRequest(text)) {
+                    // Même si l’analyse visuelle échoue ou qu’aucune clé IA
+                    // n’est configurée, un sticker ou un média reste un tour
+                    // de conversation à traiter au lieu d’être abandonné.
+                    if (!text && dmSticker) text = 'Un autocollant vient de m’être envoyé. Réagis naturellement à ce que tu vois.';
+                    if (!text && dmImage) text = 'Une image vient de m’être envoyée. Réagis naturellement à ce que tu vois.';
+                    if (!text && dmVideo) text = 'Une vidéo vient de m’être envoyée. Réagis naturellement à ce que tu vois.';
+                    if (isCeliaVideoRequest(explicitMediaRequestText)) {
                         try { await sendCeliaVideo(celia, chatId, message, config, senderJid); }
                         catch (error) {
                             console.error('[Célia DM] Envoi de la vidéo impossible:', error.message);
@@ -2033,11 +2039,13 @@ export default function setupCeliaAIHandler(celia, config) {
                         }
                         continue;
                     }
-                    const dmAction = adminIntent(text);
+                    const dmAction = /\bgroupe\b/i.test(explicitMediaRequestText)
+                        ? adminIntent(explicitMediaRequestText)
+                        : null;
                     if (dmAction) {
                         let targetGroup;
                         try {
-                            targetGroup = await findNamedGroup(celia, text);
+                            targetGroup = await findNamedGroup(celia, explicitMediaRequestText);
                         } catch (error) {
                             console.error('[Célia DM] Recherche du groupe impossible:', error.message);
                         }
@@ -2063,7 +2071,7 @@ export default function setupCeliaAIHandler(celia, config) {
                             continue;
                         }
                         try {
-                            if (await handleAdminIntent(celia, groupCommand, text, [...getBotJids(celia)][0])) {
+                            if (await handleAdminIntent(celia, groupCommand, explicitMediaRequestText, [...getBotJids(celia)][0])) {
                                 await celia.sendMessage(chatId, { text: `J’ai traité ta demande pour le groupe « ${targetGroup.subject} ».` }, { quoted: message });
                                 continue;
                             }
@@ -2080,7 +2088,6 @@ export default function setupCeliaAIHandler(celia, config) {
                     if (!text) continue;
 
                     try {
-                        let dmReplyDelivered = false;
                         diagnostics.aiAttempts += 1;
                         diagnostics.lastStage = 'dm_ai_generation';
                         const historyKey = `dm:${registeredContact.jid}`;
@@ -2092,7 +2099,7 @@ export default function setupCeliaAIHandler(celia, config) {
                             const history = await loadConversationHistory(historyKey);
                             const explicitAudioRequest = isExplicitAudioReplyRequest(text);
                             const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
-                            await celia.sendPresenceUpdate('paused', chatId);
+                            await celia.sendPresenceUpdate('composing', chatId);
                             const dmPrompt = `${prompt}\n\nCONVERSATION PRIVÉE APRÈS INSCRIPTION\nCette personne s’est inscrite explicitement aux échanges privés. Tu peux répondre normalement à ses DM. Ne lui demande pas une autorisation supplémentaire, ne la menace pas de blocage et ne prétends pas que les DM sont interdits. Garde ta personnalité habituelle.${relationship.context ? `\n\nREPÈRE DE RELATION : ${relationship.context}` : ''}`;
                             const dmMessageText = `${text}${await ownMessageReference(message, text, history, celia)}`;
                             const userTurn = {
@@ -2126,14 +2133,12 @@ export default function setupCeliaAIHandler(celia, config) {
                                 sentReply = await celia.sendMessage(chatId, opusAudio
                                     ? { audio: opusAudio, mimetype: 'audio/ogg; codecs=opus', ptt: true }
                                     : { audio, mimetype: 'audio/wav', ptt: false }, { quoted: message });
-                                dmReplyDelivered = true;
                             } else {
                                 await celia.sendPresenceUpdate('composing', chatId);
                                 const fallbackText = explicitAudioRequest
                                     ? `${reply}\n\nJe n’ai pas réussi à joindre l’audio cette fois.`
                                     : reply;
                                 sentReply = await celia.sendMessage(chatId, { text: fallbackText }, { quoted: message });
-                                dmReplyDelivered = true;
                                 reply = await editIfObviousWritingSlip(celia, chatId, sentReply, fallbackText);
                             }
                             diagnostics.repliesSent += 1;
@@ -2161,16 +2166,12 @@ export default function setupCeliaAIHandler(celia, config) {
                         diagnostics.lastStage = 'dm_reply_error';
                         await celia.sendPresenceUpdate('paused', chatId).catch(() => {});
                         console.error('[Célia DM] Erreur de réponse:', error.message);
-                        if (!dmReplyDelivered) await celia.sendMessage(chatId, { text: 'J’ai bien reçu ton message, mais j’ai eu un souci pour le traiter. Tu peux me le renvoyer ?' }, { quoted: message }).catch(() => {});
                     }
                 } catch (error) {
                     diagnostics.lastStage = 'dm_registration_error';
                     diagnostics.lastErrorAt = new Date().toISOString();
                     diagnostics.lastErrorName = error?.name || 'Error';
                     console.error('[Célia inscriptions] Traitement impossible:', error.message);
-                    await celia.sendMessage(chatId, {
-                        text: 'Je n’ai pas réussi à traiter ton message cette fois. Réessaie dans un instant.',
-                    }, { quoted: message }).catch(() => {});
                 }
                 continue;
             }
@@ -2212,7 +2213,10 @@ export default function setupCeliaAIHandler(celia, config) {
 
             const senderJid = normalizeJid(messageInfo.sender || message.key.participantAlt || message.key.participant || '');
             const ownerInGroup = checkIsOwner(senderJid, senderJid.split('@')[0], message, celia);
-            const triggered = ownerInGroup || isTriggered(message, text, botJids);
+            // Une description produite par la vision ne doit jamais être prise
+            // pour une mention de Célia. Seuls les mots réellement envoyés,
+            // une mention WhatsApp ou une réponse à son message la déclenchent.
+            const triggered = isTriggered(message, explicitMediaRequestText, botJids);
             if (triggered && isImageCreationRequest(text)) {
                 try {
                     await handleImageCreationRequest(celia, groupId, message, text, config);
@@ -2271,12 +2275,10 @@ export default function setupCeliaAIHandler(celia, config) {
             recentGroupMessages.set(groupId, recent.slice(-12));
             await rememberNoInsultsPreference(senderJid, text);
 
-            // Les commandes de groupe doivent être traitées même si le message
-            // ne contient pas le nom ou la mention de Célia. Elles ne modifient
-            // que le réglage demandé et ne mettent jamais les réponses en pause.
-            if (adminIntent(text)) {
+            // Les commandes doivent être explicites et adressées à Célia aussi.
+            if (triggered && adminIntent(explicitMediaRequestText)) {
                 try {
-                    if (await handleAdminIntent(celia, message, text, [...botJids][0])) continue;
+                    if (await handleAdminIntent(celia, message, explicitMediaRequestText, [...botJids][0])) continue;
                 } catch (error) {
                     console.error('[Célia groupe] Vérification de commande impossible:', error.message);
                     await celia.sendMessage(groupId, { text: 'Je n’ai pas pu vérifier les droits ou faire cette action.' }, { quoted: message });
@@ -2284,10 +2286,15 @@ export default function setupCeliaAIHandler(celia, config) {
                 }
             }
 
+            if (!triggered) {
+                diagnostics.groupIgnored += 1;
+                continue;
+            }
+
             const explicitAudioRequest = isExplicitAudioReplyRequest(text);
             const now = Date.now();
 
-            if (triggered && isCeliaVideoRequest(text)) {
+            if (triggered && isCeliaVideoRequest(explicitMediaRequestText)) {
                 try { await sendCeliaVideo(celia, groupId, message, config, senderJid); }
                 catch (error) {
                     console.error('[Célia groupe] Envoi de vidéo impossible:', error.message);
@@ -2307,7 +2314,6 @@ export default function setupCeliaAIHandler(celia, config) {
             lastResponses.set(groupId, now);
             if (senderJid) lastAuthorResponses.set(senderJid, now);
 
-            let groupReplyDelivered = false;
             await enqueueReply(groupId, async isCurrent => {
             try {
                 diagnostics.aiAttempts += 1;
@@ -2335,7 +2341,7 @@ export default function setupCeliaAIHandler(celia, config) {
                 await saveConversationHistory(groupId, [...history, userTurn].slice(-MAX_HISTORY));
                 if (groupMemoryMediaType) scheduleMediaMemoryRedaction(groupId, messageId, speaker, groupMemoryMediaType);
                 const wantsAudio = explicitAudioRequest || Math.random() < (config.AUDIO_REPLY_CHANCE ?? 0.32);
-                await celia.sendPresenceUpdate('paused', groupId);
+                await celia.sendPresenceUpdate('composing', groupId);
                 const generatedAnswer = await generateReplyWhenAvailable(prompt, history, speaker, messageForModel, config, isCurrent);
                 const candidateAnswer = avoidInsultInReply(generatedAnswer, relationship.avoidInsults);
                 const answer = !candidateAnswer || /^\[SKIP\]$/i.test(String(candidateAnswer).trim())
@@ -2360,14 +2366,12 @@ export default function setupCeliaAIHandler(celia, config) {
                     await celia.sendMessage(groupId, opusAudio
                         ? { audio: opusAudio, mimetype: 'audio/ogg; codecs=opus', ptt: true }
                         : { audio, mimetype: 'audio/wav', ptt: false }, { quoted: message });
-                    groupReplyDelivered = true;
                 } else {
                     await celia.sendPresenceUpdate('composing', groupId);
                     const fallbackText = explicitAudioRequest
                         ? `${trimmedAnswer}\n\nJe n’ai pas réussi à joindre l’audio cette fois.`
                         : trimmedAnswer;
                     const sentReply = await celia.sendMessage(groupId, { text: fallbackText }, { quoted: message });
-                    groupReplyDelivered = true;
                     finalAnswer = await editIfObviousWritingSlip(celia, groupId, sentReply, fallbackText);
                 }
                 diagnostics.repliesSent += 1;
@@ -2397,7 +2401,6 @@ export default function setupCeliaAIHandler(celia, config) {
                 diagnostics.lastStage = 'group_reply_error';
                 await celia.sendPresenceUpdate('paused', groupId).catch(() => {});
                 console.error('[Célia IA] Erreur de réponse:', error.message);
-                if (!groupReplyDelivered) await celia.sendMessage(groupId, { text: 'J’ai bien reçu ton message, mais j’ai eu un souci pour le traiter. Tu peux me le renvoyer ?' }, { quoted: message }).catch(() => {});
             }
             });
         }
