@@ -1843,7 +1843,12 @@ export default function setupCeliaAIHandler(celia, config) {
             }
             if (isGroup && text && typeof celia.sendMessage === 'function') {
                 const senderKey = normalizeJid(messageInfo.sender || message.key.participantAlt || message.key.participant || '');
-                reactedToMessage = await maybeReactToMessage(celia, chatId, message, text, senderKey, config);
+                const groupBotJids = getBotJids(celia);
+                // Un message directement adressé à Célia reçoit sa réponse
+                // habituelle; la réaction automatique reste pour les autres.
+                if (!isTriggered(message, text, groupBotJids)) {
+                    reactedToMessage = await maybeReactToMessage(celia, chatId, message, text, senderKey, config);
+                }
             }
             if (!isGroup) {
                 const senderIds = [message.key.remoteJid, message.key.remoteJidAlt, message.key.participant, message.key.participantAlt, messageInfo.sender]
