@@ -49,7 +49,7 @@ const attachedCeliaSockets = new WeakSet();
 const MAX_HISTORY = 40;
 const MEMORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const MEMORY_MAX_CHARS = 1200;
-let geminiKeyCursor = 0;
+const geminiKeyCursors = new Map();
 
 async function enqueueReply(chatId, task) {
     // FIFO: garder chaque message entrant dans la file, notamment ceux reçus
@@ -220,17 +220,18 @@ async function fetchWithGeminiKeyFallback(url, options, config, purpose = 'chat'
     const keys = getGeminiApiKeys(config, purpose);
     if (!keys.length) throw new Error('Clé Gemini absente de la configuration.');
 
+    // Réserver la clé avant le premier await : des appels simultanés reçoivent
+    // ainsi des clés différentes au lieu de se regrouper sur la même clé.
+    const startIndex = (geminiKeyCursors.get(purpose) || 0) % keys.length;
+    geminiKeyCursors.set(purpose, (startIndex + 1) % keys.length);
     let lastResponse;
     for (let offset = 0; offset < keys.length; offset++) {
-        const keyIndex = (geminiKeyCursor + offset) % keys.length;
+        const keyIndex = (startIndex + offset) % keys.length;
         const headers = new Headers(options.headers || {});
         headers.set('x-goog-api-key', keys[keyIndex]);
         try {
             const response = await fetch(url, { ...options, headers });
-            if (response.ok) {
-                geminiKeyCursor = (keyIndex + 1) % keys.length;
-                return response;
-            }
+            if (response.ok) return response;
 
             lastResponse = response;
             const retryable = [401, 403, 429, 500, 502, 503, 504].includes(response.status);
