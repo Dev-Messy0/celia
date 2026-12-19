@@ -1,0 +1,47 @@
+name: Stop Célia on VPS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: celia-vps-deploy
+  cancel-in-progress: false
+
+jobs:
+  stop:
+    runs-on: ubuntu-latest
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      SSHPASS: ${{ secrets.VPS_PASSWORD }}
+    steps:
+      - name: Install SSH tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sshpass
+      - name: Validate VPS access
+        run: |
+          test -n "$VPS_HOST" && test -n "$VPS_USER" && test -n "$SSHPASS" || {
+            echo '::error::VPS connection secrets are missing.'
+            exit 1
+          }
+      - name: Stop Célia and verify it is offline
+        run: |
+          sshpass -e ssh -o StrictHostKeyChecking=no "$VPS_USER@$VPS_HOST" <<'REMOTE'
+          set -Eeuo pipefail
+          pm2 delete celia || true
+          pm2 save
+          if pm2 describe celia >/dev/null 2>&1; then
+            echo 'Célia is still registered in PM2.' >&2
+            exit 1
+          fi
+          if curl --fail --silent --max-time 3 http://127.0.0.1:3777/health >/dev/null; then
+            echo 'Célia health endpoint still responds.' >&2
+            exit 1
+          fi
+          echo 'Célia is stopped and its health endpoint is offline.'
+          pm2 status
+          REMOTE
