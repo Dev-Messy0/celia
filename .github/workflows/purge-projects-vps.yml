@@ -1,0 +1,97 @@
+name: Purge Célia, Lucia and Hostly from VPS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: celia-vps-deploy
+  cancel-in-progress: false
+
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      SSHPASS: ${{ secrets.VPS_PASSWORD }}
+    steps:
+      - name: Install SSH tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sshpass
+      - name: Validate VPS access
+        run: |
+          test -n "$VPS_HOST" && test -n "$VPS_USER" && test -n "$SSHPASS" || {
+            echo '::error::VPS connection secrets are missing.'
+            exit 1
+          }
+      - name: Stop services and remove project data
+        run: |
+          sshpass -e ssh -o StrictHostKeyChecking=no "$VPS_USER@$VPS_HOST" <<'REMOTE'
+          set -Eeuo pipefail
+
+          pm2 delete celia || true
+          pm2 delete lucia || true
+          pm2 save
+
+          for unit in hostly hostly-update.service hostly-update.timer; do
+            systemctl disable --now "$unit" 2>/dev/null || true
+          done
+
+          if command -v docker >/dev/null 2>&1; then
+            for pattern in hostly- db-; do
+              ids=$(docker ps -aq --filter "name=$pattern" || true)
+              if [ -n "$ids" ]; then docker rm -f $ids; fi
+            done
+            images=$(docker images -q --filter 'reference=hostly-*' | sort -u || true)
+            if [ -n "$images" ]; then docker image rm -f $images || true; fi
+          fi
+
+          rm -rf -- /opt/celia /opt/lucia /opt/hostly /opt/hostly-src
+          rm -f -- /root/.pm2/logs/celia-*.log /root/.pm2/logs/lucia-*.log
+          rm -f -- /usr/local/bin/hostly
+          rm -f -- /etc/systemd/system/hostly.service \
+            /etc/systemd/system/hostly-update.service \
+            /etc/systemd/system/hostly-update.timer
+          rm -rf -- /etc/hostly
+          rm -f -- /etc/nginx/sites-enabled/hostly.conf \
+            /etc/nginx/sites-available/hostly.conf
+          systemctl daemon-reload
+          systemctl reset-failed 2>/dev/null || true
+          if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+            systemctl reload nginx || true
+          fi
+          if command -v ufw >/dev/null 2>&1; then
+            ufw --force delete allow 3777/tcp >/dev/null 2>&1 || true
+            ufw --force delete allow 3778/tcp >/dev/null 2>&1 || true
+          fi
+
+          for path in /opt/celia /opt/lucia /opt/hostly /opt/hostly-src \
+            /etc/hostly /etc/systemd/system/hostly.service \
+            /etc/systemd/system/hostly-update.service \
+            /etc/systemd/system/hostly-update.timer \
+            /etc/nginx/sites-enabled/hostly.conf \
+            /etc/nginx/sites-available/hostly.conf \
+            /usr/local/bin/hostly; do
+            if [ -e "$path" ]; then
+              echo "Path remains after purge: $path" >&2
+              exit 1
+            fi
+          done
+
+          if pm2 describe celia >/dev/null 2>&1 || pm2 describe lucia >/dev/null 2>&1; then
+            echo 'Célia or Lucia remains registered in PM2.' >&2
+            exit 1
+          fi
+          for port in 3777 3778; do
+            if curl --fail --silent --max-time 2 "http://127.0.0.1:$port/health" >/dev/null; then
+              echo "Project health endpoint still responds on port $port." >&2
+              exit 1
+            fi
+          done
+          echo 'Célia, Lucia and Hostly services and application data were removed.'
+          pm2 status
+          REMOTE
